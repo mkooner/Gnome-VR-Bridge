@@ -17,7 +17,6 @@
 //   - proxy construction is lazy: it succeeds even when the daemon is not
 //     running, so no proxy re-creation logic is needed
 
-import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
