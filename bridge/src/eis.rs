@@ -525,10 +525,7 @@ impl EisSession {
         let uptime = self.session_started
             .map(|t| t.elapsed().as_secs())
             .unwrap_or(0);
-        let awaiting_approval = self.state == SessionState::Connecting
-            && self.connecting_since
-                .map(|t| t.elapsed() > Duration::from_secs(3))
-                .unwrap_or(false);
+        let awaiting_approval = self.awaiting_approval();
         serde_json::json!({
             "state": self.state.as_str(),
             "awaiting_approval": awaiting_approval,
@@ -549,6 +546,14 @@ impl EisSession {
                 .map(|d| d.as_secs())
                 .unwrap_or(0),
         })
+    }
+
+    /// True while the portal consent dialog is expected to be pending.
+    pub fn awaiting_approval(&self) -> bool {
+        self.state == SessionState::Connecting
+            && self.connecting_since
+                .map(|t| t.elapsed() > Duration::from_secs(3))
+                .unwrap_or(false)
     }
 
     pub fn note_error(&mut self, msg: &str) {

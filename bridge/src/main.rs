@@ -7,6 +7,7 @@
 // See docs/VR_INPUT_PROTOCOL.md for the socket protocol and
 // docs/RESEARCH.md for the architecture.
 
+mod dbus;
 mod eis;
 mod eis_ffi;
 mod keycode;
@@ -147,9 +148,26 @@ fn main() {
     };
     eprintln!("[bridge] VR input socket: {:?}", args.socket_path);
 
-    if !args.no_dbus {
-        eprintln!("[bridge] NOTE: D-Bus service not yet wired (Phase 3b) — running socket-only");
+    if args.no_dbus {
+        eprintln!("[bridge] D-Bus service disabled (--no-dbus)");
     }
+
+    // D-Bus service plumbing: status flows main→dbus (tokio unbounded),
+    // commands flow dbus→main (std mpsc, polled each iteration).
+    let (status_tx, status_rx) = tokio::sync::mpsc::unbounded_channel::<dbus::StatusSnapshot>();
+    let (cmd_rx, _dbus_handle): (
+        std::sync::mpsc::Receiver<dbus::BridgeCmd>,
+        Option<std::thread::JoinHandle<()>>,
+    ) = if args.no_dbus {
+        let (tx, rx) = std::sync::mpsc::channel::<dbus::BridgeCmd>();
+        drop(tx);
+        (rx, None)
+    } else {
+        let (rx, handle) = dbus::spawn(status_rx, args.debug);
+        (rx, Some(handle))
+    };
+    let mut last_status_push = Instant::now()
+        - Duration::from_secs(10); // push immediately on first iterations
 
     let mut session = EisSession::new(args.debug);
     session.start();
@@ -162,6 +180,30 @@ fn main() {
     eprintln!("[bridge] started (pid {})", std::process::id());
 
     while !SHUTDOWN.load(Ordering::SeqCst) {
+        // ---- D-Bus commands (Reconnect / SetDebug / Quit) ----
+        match cmd_rx.try_recv() {
+            Ok(dbus::BridgeCmd::Reconnect) => {
+                eprintln!("[bridge] reconnect requested via D-Bus");
+                session.teardown();
+                session.state = SessionState::Disconnected;
+                reconnect_at = None;
+                backoff = Duration::from_secs(2);
+                session.start();
+            }
+            Ok(dbus::BridgeCmd::SetDebug(on)) => {
+                session.debug = on;
+                eprintln!("[bridge] debug logging {on}");
+            }
+            Ok(dbus::BridgeCmd::Quit) => {
+                eprintln!("[bridge] quit requested via D-Bus");
+                break;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                // D-Bus service gone (or disabled); keep serving the socket.
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+
         // ---- build poll set ----
         let oeffis_fd = session.oeffis_fd();
         let ei_fd = session.ei_fd();
@@ -261,7 +303,7 @@ fn main() {
                         break;
                     }
                     let resp = execute_command(&mut session, &line);
-                    if args.debug {
+                    if session.debug {
                         eprintln!("[bridge][cmd] {:?} -> {}", line.trim_end(), resp.trim_end());
                     }
                     server.queue_response(i, &resp);
@@ -273,12 +315,24 @@ fn main() {
         }
 
         // ---- state tracking / reconnect ----
-        if session.state != last_state {
+        let state_changed = session.state != last_state;
+        if state_changed {
             eprintln!("[bridge] state: {} -> {}", last_state.as_str(), session.state.as_str());
             last_state = session.state;
             if session.state == SessionState::Ready {
                 backoff = Duration::from_secs(2); // reset on success
             }
+        }
+
+        // ---- push status snapshot to D-Bus thread (every 2 s or on change) ----
+        if state_changed || last_status_push.elapsed() >= Duration::from_secs(2) {
+            last_status_push = Instant::now();
+            let snap = dbus::StatusSnapshot {
+                state: session.state.as_str().to_string(),
+                awaiting_approval: session.awaiting_approval(),
+                status_json: session.status_json().to_string(),
+            };
+            let _ = status_tx.send(snap); // unbounded; Err only if receiver dropped
         }
 
         if let Some(at) = reconnect_at {

@@ -80,6 +80,30 @@ Key names: `a`–`z`, `0`–`9`, `enter`/`return`, `space`, `tab`, `esc`,
 }
 ```
 
+## D-Bus service (status & control)
+
+The daemon also owns a session-bus service for the GNOME extension and other
+integrations (status display, toggles, reconnect). Input injection stays on
+the unix socket above — D-Bus is introspection/control only.
+
+- Bus name: `io.github.gnomevrbridge`
+- Object path: `/io/github/gnomevrbridge`
+- Interface: `io.github.gnomevrbridge.Service1`
+
+| Member | Type | Description |
+|---|---|---|
+| `State` | property `s` | `disconnected`\|`connecting`\|`eis-connecting`\|`ready`\|`failed` |
+| `AwaitingApproval` | property `b` | True while the portal consent dialog is expected pending |
+| `StatusJson` | property `s` | Same JSON schema as the socket `status` command |
+| `DebugLogging` | property `b` (writable) | Verbose stderr logging toggle |
+| `GetStatus()` | method → `s` | Same JSON as `StatusJson` |
+| `Reconnect()` | method | Tear down and re-establish the EIS session (new consent dialog) |
+| `Quit()` | method | Graceful shutdown (same trust domain as the socket) |
+
+No `PropertiesChanged` signals in v1 — poll `State`/`AwaitingApproval`
+(the extension polls every few seconds). Verify with `tests/dbus-test.py`
+(`--reconnect` / `--quit` for the destructive checks).
+
 ## Session lifecycle & consent
 
 - On daemon start (and after every failure/reconnect), the XDG RemoteDesktop
