@@ -66,7 +66,7 @@ fi
 echo "[2/6] starting input capture observer..."
 echo "[2/6] NOTE: during capture the cursor becomes invisible (mutter behavior);"
 echo "[2/6]       do NOT press keyboard shortcuts during the run."
-"$HERE/capture-observe" --duration 240 --barrier 0 800 0 900 \
+"$HERE/capture-observe" --duration 240 --barrier 0 400 0 1300 \
 	--out "$OUT/capture.log" > "$OUT/observe.log" 2>&1 &
 OBS_PID=$!
 for i in $(seq 1 10); do
@@ -158,15 +158,20 @@ echo "      simulator ready"
 echo "[5/6] running input phases (do not touch mouse/keyboard!)"
 
 # Phase 0a: activate input capture by entering the barrier hit box with the
-# virtual absolute pointer (mutter only forwards captured events after a
-# barrier hit; the hit box is ~2px inside the screen edge)
+# virtual absolute pointer. The barrier spans logical y 400-1300 on the left
+# edge; the sweep covers both logical and physical (scale 1.25) coordinate
+# interpretations of the EIS absolute pointer. Mutter only forwards captured
+# events after a barrier hit.
 phase activate start
-vsend "abs 1 850"
+for y in 500 650 800 950 1100 1250; do
+	vsend "abs 1 $y"
+	sleep 0.15
+done
 sleep 1.0
 if grep -qE "MOTION|KEY|BUTTON" "$OUT/capture.log" 2>/dev/null; then
 	echo "      input capture activated (events flowing)"
 else
-	echo "      WARN: no captured events after barrier hit — capture may not be"
+	echo "      WARN: no captured events after barrier sweep — capture may not be"
 	echo "      activated; target-app checks below still validate event delivery"
 fi
 phase activate end
@@ -191,7 +196,7 @@ phase virt start
 vsend "rel 80 40";    sleep 0.25
 vsend "rel -40 25";   sleep 0.25
 vsend "click";        sleep 0.3
-vsend "scroll -2";    sleep 0.3
+vsend "scroll -120";  sleep 0.3
 vsend "type virtbeta"; sleep 0.6
 phase virt end
 
@@ -220,8 +225,8 @@ sleep 0.1
 vsend "type shifttest" & J4=$!
 wait $J3 $J4
 sleep 0.6
-# C5: scroll from both (attribution: discrete values +3 vs -1)
-psend "scroll 3";     vsend "scroll -1";  sleep 0.4
+# C5: scroll from both (libei wants discrete values like ±120)
+psend "scroll 3";     vsend "scroll -120";  sleep 0.4
 phase both end
 
 echo "      phases complete"

@@ -76,10 +76,13 @@ static void log_event(observer_t *o, const char *fmt, ...)
 	fflush(o->out);
 }
 
+static observer_t *g_observer = NULL;
+
 static void on_sigint(int sig)
 {
 	(void)sig;
-	/* handled via flag; g_main-less poll loop checks it */
+	if (g_observer)
+		g_observer->quit = true;
 }
 
 /* ---------------------------------------------------------------- */
@@ -339,6 +342,7 @@ int main(int argc, char **argv)
 
 	signal(SIGINT, on_sigint);
 	signal(SIGTERM, on_sigint);
+	g_observer = &o;
 
 	if (out_path) {
 		o.out = fopen(out_path, "w");

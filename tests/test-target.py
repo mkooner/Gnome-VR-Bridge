@@ -79,7 +79,7 @@ class Target:
     def on_activate(self, app):
         win = Gtk.ApplicationWindow(application=app)
         win.set_title("VR Bridge Test Target")
-        win.set_default_size(1000, 700)
+        win.set_default_size(2400, 1600)
         self.win = win
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
