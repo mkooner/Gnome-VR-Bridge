@@ -1,0 +1,27 @@
+# GNOME VR Bridge — EIS virtual input service for GNOME Wayland
+#
+# User-level systemd unit (installed to ~/.config/systemd/user/ by
+# packaging/install.sh). Starts with the graphical session, restarts on
+# crash. The daemon supervises its own EIS session internally (reconnect
+# with backoff); this unit is only a backstop for process crashes.
+#
+# Manage:
+#   systemctl --user status gnome-vr-bridge
+#   journalctl --user -u gnome-vr-bridge -f
+
+[Unit]
+Description=GNOME VR Bridge — VR input service (EIS) for GNOME Wayland
+# Documentation= set once the project has a public URL
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/gnome-vr-bridge
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+# XDG_RUNTIME_DIR and DBUS_SESSION_BUS_ADDRESS are provided by the user
+# manager; the daemon finds the portal through the session bus.
+
+[Install]
+WantedBy=graphical-session.target

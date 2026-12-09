@@ -153,3 +153,100 @@ python3 analyze.py /tmp/opencode/run1
 
 Diagnostics (use with caution): `click-test.sh`, `click-offset-test.sh`,
 `click-order-test.sh`, `sanity-physical.sh`.
+
+---
+
+# Phase 3+ Addendum (2026-12-09, same day)
+
+## 6. Production daemon re-verification (Phase 3/3b)
+
+The full simultaneous-input suite was re-run **against the production Rust
+daemon** (not the C prototype): `tests/run-simultaneous-test.sh` auto-detects
+a running `gnome-vr-bridge` and prefers it.
+
+- Result: **13/13 PASS** (`/tmp/opencode/bridge-test2`), 0 daemon errors,
+  0 reconnects, 29 chars typed through the bridge.
+- D-Bus service: `tests/dbus-test.py` → **10/10 PASS**, including a **live
+  Reconnect**: `sessions_started` 1→2, state cycled
+  ready→connecting→eis-connecting→ready in <5 s.
+- **Approval caching (verified):** the reconnect raised NO new consent
+  dialog — the portal caches the approval for the login session.
+
+Bugs found & fixed during Phase 3 (kept here so they stay fixed):
+
+1. `oeffis_get_event` loop had no `NONE` exit — Rust's `!` (never) type for
+   non-breaking loops silently hid the missing break; the daemon busy-spun
+   and ignored SIGTERM (two zombie processes survived until SIGKILL).
+2. zbus 5 API mismatches: `#[interface]` + `#[zbus(property(...))]`
+   attribute syntax; `Builder::build()` is async; `Builder::unique_name()`
+   takes a name, not a bool.
+
+## 7. Stability soak (Test 8) — the Phase 2 "NOT DONE" item
+
+`scripts/soak-test.sh` — 30 min, safe by design (relative motions + status
+polls only; no clicks/typing into arbitrary windows).
+
+SOAK_RESULT_PLACEHOLDER
+
+## 8. GNOME Shell extension (Phase 4)
+
+- Code complete (`extension/`): indicator + status menu (state, uptime,
+  devices, stats), Reconnect + Debug-logging actions, self-healing 2 s poll.
+- Every GJS D-Bus pattern was verified against the live daemon with
+  standalone `gjs` probes before integration (proxy wrapper XML,
+  `GetStatusAsync`/`ReconnectAsync`, dedicated Properties proxy for
+  awaitable `SetAsync`, lazy construction while the daemon is absent,
+  bundled-SVG icon loading). Note: GJS `makeProxyWrapper` wraps only the
+  FIRST interface of the XML, and wrapper property setters are
+  fire-and-forget async — hence the separate Properties proxy.
+- Static checks pass (`node --check`, JSON/SVG validation).
+- **First live load requires a shell restart**: GNOME Shell 51.2 scans
+  extension directories only at startup (verified in source: no file
+  monitor; `ReloadExtension` is stubbed as NOT_SUPPORTED; `Eval` requires
+  unsafe-mode). The extension is symlink-installed and pre-registered in
+  `enabled-extensions`; `tests/extension-test.sh` verifies after restart.
+- Status: **pending live verification** (shell restart).
+
+## 9. SteamVR / WayVR integration (Phase 5)
+
+- Environment survey (this machine): WayVR `wayvr-git 26.12.0` installed;
+  `input_emulation_method = "Uinput"` (VR input via the kernel path — the
+  proven pairing with the bridge); `wvr_input_capture = "None"` (physical
+  input not grabbed).
+- `scripts/check-vr-stack.sh`: **7 OK / 2 WARN (VR runtime off — expected)
+  / 0 FAIL**.
+- `docs/STEAMVR_INTEGRATION.md`: full-stack architecture, WayVR config
+  guidance (including the untested "two EIS clients" pairing warning), and
+  the **manual VR-session test checklist (Test 10)**.
+- Status: **Test 10 pending a real headset session** (checklist ready).
+
+## 10. PipeWire / capture diagnostics (Phase 6)
+
+- `scripts/diagnose-pipewire.sh`: **11 OK / 3 benign WARN / 0 FAIL**.
+  ScreenCast + RemoteDesktop portal interfaces available;
+  xdg-desktop-portal-gnome 51.0-2.1 installed; uinput + input group OK;
+  audio defaults present.
+- Warnings interpreted in `docs/PIPEWIRE_DIAGNOSTICS.md` (on-demand portal
+  backend, token dir, cosmetic "Failed to associate portal window" journal
+  noise). Also documented: a leftover `hyprland-portals.conf` on this
+  GNOME system — the gnome backend demonstrably handles RemoteDesktop here.
+
+## 11. Packaging (Phase 7)
+
+- `packaging/gnome-vr-bridge.service` — systemd **user** unit anchored to
+  `graphical-session.target`, `Restart=on-failure`.
+- `packaging/install.sh` / `uninstall.sh` — user-level only (no sudo,
+  nothing system-wide): binary → `~/.local/bin`, extension → user ext dir,
+  unit → `~/.config/systemd/user`, extension pre-registered.
+- `README.md` — project overview, quick start, limitations.
+
+## 12. Updated task-suite mapping
+
+| Test | Status |
+|---|---|
+| Tests 1–7, 9 (simultaneous input) | PASS — re-verified against production daemon (§6) |
+| Test 8 (30-min stability) | see §7 |
+| Test 10 (concurrent with SteamVR) | checklist ready; **pending live VR session** (§9) |
+| D-Bus service | PASS 10/10 (§6) |
+| Extension | code complete; pending shell restart (§8) |
+| PipeWire/capture diagnostics | PASS with benign warnings (§10) |
