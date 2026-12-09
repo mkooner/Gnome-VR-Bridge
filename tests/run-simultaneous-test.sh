@@ -81,8 +81,7 @@ echo "      observer running (pid $OBS_PID)"
 GVRB_DIR=/tmp/opencode/gvrb
 REUSE_PROTO=0
 if [ -p "$GVRB_DIR/proto.in" ] && [ -f "$GVRB_DIR/proto.pid" ] \
-   && kill -0 "$(cat "$GVRB_DIR/proto.pid")" 2>/dev/null \
-   && grep -q "device resumed.*virtual keyboard" "$GVRB_DIR/proto.log" 2>/dev/null; then
+   && kill -0 "$(cat "$GVRB_DIR/proto.pid")" 2>/dev/null; then
 	REUSE_PROTO=1
 fi
 
@@ -115,7 +114,21 @@ else
 	vsend() { echo "$1" >&4; }
 fi
 
-if [ "$REUSE_PROTO" != "1" ]; then
+if [ "$REUSE_PROTO" = "1" ]; then
+	# daemon exists; it may still be waiting for consent dialog approval
+	READY=0
+	for i in $(seq 1 180); do
+		grep -q "device resumed.*virtual keyboard" "$GVRB_DIR/proto.log" 2>/dev/null && { READY=1; break; }
+		kill -0 "$(cat "$GVRB_DIR/proto.pid")" 2>/dev/null || break
+		sleep 1
+	done
+	if [ "$READY" != "1" ]; then
+		echo "FATAL: virtual input daemon not ready (consent dialog pending?)"
+		cat "$GVRB_DIR/proto.log" 2>/dev/null
+		exit 1
+	fi
+	echo "      virtual input ready (reused daemon)"
+else
 	READY=0
 	for i in $(seq 1 180); do
 		grep -q "device resumed.*virtual keyboard" "$OUT/proto.log" 2>/dev/null && { READY=1; break; }
