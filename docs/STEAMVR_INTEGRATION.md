@@ -118,7 +118,7 @@ Setup: launch `tests/run-simultaneous-test.sh`'s target window manually
 | 6 | `python3 tests/bridge-send.py type "vr bridge hello"` | text appears in focused window (EIS path, third concurrent source) |
 | 7 | `tests/bridge-send.py click right` | right-click arrives |
 | 8 | Extension menu (after shell restart) | indicator shows Connected; stats increment as you inject |
-| 9 | Kill the bridge daemon mid-session (`scripts/stop-bridge.sh`), restart it | consent NOT re-asked (approval cached per login ✅); session re-approves automatically; injection works again |
+| 9 | Kill the bridge daemon mid-session (`scripts/stop-bridge.sh`), restart it from the **same binary path** | no consent re-ask (verified: same-path restarts and in-process reconnects are cached); injection works again. Note: starting from a *different* binary path DOES re-ask |
 | 10 | Record results in docs/TESTING.md | this checklist becomes the permanent Test-10 record |
 
 Known limitations to keep in mind during the test (docs/TESTING.md §1.2):

@@ -261,3 +261,43 @@ polls only; no clicks/typing into arbitrary windows).
 | D-Bus service | PASS 10/10 (§6) |
 | Extension | code complete; pending shell restart (§8) |
 | PipeWire/capture diagnostics | PASS with benign warnings (§10) |
+
+## 13. Packaging verification (Phase 7) — round-trip tested
+
+Full install → uninstall → reinstall round-trip on the live system:
+
+| Step | Result |
+|---|---|
+| `packaging/install.sh` (release build, binary → `~/.local/bin`, extension copy, unit enable+start) | PASS — unit active |
+| Daemon ready after install | PASS — **new consent dialog appeared** (new executable path; §14), approved → ready |
+| Concurrent input suite vs the **release, unit-managed** daemon | **13/13 PASS** (`/tmp/opencode/release-test1`) |
+| D-Bus suite vs release daemon | **10/10 PASS** incl. live `Quit` (clean shutdown, bus name released; unit stays inactive — `Restart=on-failure` does not resurrect a clean exit) |
+| Same-path restart after Quit | PASS — ready in ~5 s, **no dialog** |
+| `packaging/uninstall.sh` | PASS after bug fix (below): unit disabled, binary/extension/gsettings entry removed |
+| Clean-removal verification | PASS — no unit, no wants symlink, no binary, no extension dir, no bus name |
+| Reinstall + verification | PASS — ready in ~26 s (no dialog action needed), unit enabled+active, `check-vr-stack` 0 FAIL, dbus 8/8 |
+
+**Bug found & fixed by the round-trip:** `uninstall.sh` gated `systemctl
+disable` behind `list-unit-files | grep -q`; under `set -o pipefail`,
+grep's early exit SIGPIPEs the producer, so the pipeline fails *even on a
+match* → disable was skipped → a dangling
+`graphical-session.target.wants/` symlink remained (login noise). Fixed:
+unconditional idempotent disable + explicit symlink cleanup; the leftover
+symlink on this system was removed manually.
+
+Notes: install replaces the dev extension **symlink** with a real copy —
+the repo `extension/` remains the source of truth; re-run `install.sh`
+(after a shell restart) to pick up extension edits.
+
+## 14. Consent-caching semantics (corrected — verified on GNOME 51.2)
+
+An earlier claim ("approvals cached per login") was too broad. Verified:
+
+| Scenario | Dialog? |
+|---|---|
+| `Reconnect` within a running daemon | **No** — ready <5 s |
+| Restart from the **same executable path** | **No** — ready ~5 s (Quit→restart test) |
+| Start from a **different executable path** (dev build → installed copy) | **Yes** — fresh consent required |
+
+Docs updated accordingly (VR_INPUT_PROTOCOL.md §Session lifecycle, README,
+STEAMVR_INTEGRATION.md §5 step 9).

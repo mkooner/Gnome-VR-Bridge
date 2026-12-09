@@ -14,11 +14,16 @@ UUID="gnome-vr-bridge@localhost"
 echo "== GNOME VR Bridge uninstaller (user-level) =="
 
 # -- systemd unit --
-if systemctl --user list-unit-files 2>/dev/null | grep -q gnome-vr-bridge; then
-	systemctl --user disable --now gnome-vr-bridge.service 2>/dev/null || true
-	echo "-- unit disabled+stopped"
-fi
+# NOTE: disable unconditionally (idempotent). Do NOT gate this on a
+# `list-unit-files | grep` probe: under `pipefail`, grep -q's early exit
+# SIGPIPEs the producer and the pipeline fails even on a match (bug found
+# by the install/uninstall round-trip test — it left a dangling wants/
+# symlink behind).
+systemctl --user disable --now gnome-vr-bridge.service 2>/dev/null || true
+echo "-- unit disabled+stopped"
 rm -f "$HOME/.config/systemd/user/gnome-vr-bridge.service"
+# belt-and-braces: remove the wants symlink even if disable couldn't
+rm -f "$HOME/.config/systemd/user/graphical-session.target.wants/gnome-vr-bridge.service"
 systemctl --user daemon-reload 2>/dev/null || true
 
 # -- any running daemon (unit-managed or dev-managed) --

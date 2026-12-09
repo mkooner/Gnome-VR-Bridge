@@ -36,8 +36,9 @@ GNOME Shell extension ◄── D-Bus (io.github.gnomevrbridge)               �
   [docs/TESTING.md](docs/TESTING.md) §2).
 - Kernel-path devices (e.g. WayVR's uinput emulation) coexist with the EIS
   path — proven by the concurrent test suite.
-- Consent: one portal dialog per daemon login session; approvals are cached
-  by the portal for the rest of the login (reconnects don't re-ask).
+- Consent: one portal dialog per **executable path** per login session —
+  reconnects and same-path restarts don't re-ask (verified); moving the
+  binary to a new path does (verified).
 - The daemon supervises its session (exponential-backoff reconnect) and
   exposes status/control over D-Bus for the extension.
 
