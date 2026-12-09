@@ -98,18 +98,43 @@ else
 	echo "[2/5] skipping input capture (intercepts input by design — see docs/RESEARCH.md)"
 fi
 
-# ---------------------------------------------------------------- 3+4. input daemons
-# The virtual input daemon can be reused if start-vr-input.sh already ran one
-# (its consent dialog waits indefinitely; the daemon holds the session for its
-# whole lifetime). Otherwise start our own (dialog appears, must be approved).
+# ---------------------------------------------------------------- 3. virtual input source
+# Preference order:
+#   (a) a running gnome-vr-bridge daemon (the production path)
+#   (b) a reusable eis-proto test daemon from start-vr-input.sh
+#   (c) start a fresh eis-proto daemon (consent dialog appears)
 GVRB_DIR=/tmp/opencode/gvrb
+BRIDGE_SOCKET="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/gnome-vr-bridge/input.sock"
+BRIDGE_MODE=0
+if [ -S "$BRIDGE_SOCKET" ]; then
+	if python3 "$HERE/bridge-send.py" --socket "$BRIDGE_SOCKET" ping 2>/dev/null | grep -q pong; then
+		BRIDGE_MODE=1
+	fi
+fi
+
+PROTO_STARTED=0
+if [ "$BRIDGE_MODE" = "1" ]; then
+	echo "[3/5] using running gnome-vr-bridge daemon"
+	vsend() { python3 "$HERE/bridge-send.py" --socket "$BRIDGE_SOCKET" "$1" > /dev/null; }
+	READY=0
+	ST=""
+	for i in $(seq 1 180); do
+		ST=$(python3 "$HERE/bridge-send.py" --socket "$BRIDGE_SOCKET" status 2>/dev/null)
+		echo "$ST" | grep -q '"state":"ready"' && { READY=1; break; }
+		sleep 1
+	done
+	if [ "$READY" != "1" ]; then
+		echo "FATAL: bridge not ready (consent dialog pending?)"; echo "$ST"; exit 1
+	fi
+	echo "      bridge ready"
+else
+# The eis-proto daemon can be reused if start-vr-input.sh already ran one
 REUSE_PROTO=0
 if [ -p "$GVRB_DIR/proto.in" ] && [ -f "$GVRB_DIR/proto.pid" ] \
    && kill -0 "$(cat "$GVRB_DIR/proto.pid")" 2>/dev/null; then
 	REUSE_PROTO=1
 fi
 
-PROTO_STARTED=0
 if [ "$REUSE_PROTO" = "1" ]; then
 	PROTO_FIFO="$GVRB_DIR/proto.in"
 	PROTO_STARTED=0
@@ -122,6 +147,7 @@ else
 	PROTO_STARTED=1
 	exec 4> "$PROTO_FIFO"
 fi
+fi
 
 echo "[4/5] starting uinput simulator (kernel-path 'physical' input)..."
 "$HERE/uinput-sim" --serve < "$SIM_FIFO" > "$OUT/sim.log" 2>&1 &
@@ -129,23 +155,25 @@ SIM_PID=$!
 exec 3> "$SIM_FIFO"
 
 psend() { echo "$1" >&3; }
-if [ "$REUSE_PROTO" = "1" ]; then
-	vsend() { echo "$1" > "$PROTO_FIFO"; }
-else
-	vsend() { echo "$1" >&4; }
-fi
-
-if [ "$REUSE_PROTO" != "1" ]; then
-	READY=0
-	for i in $(seq 1 180); do
-		grep -q "device resumed.*virtual keyboard" "$OUT/proto.log" 2>/dev/null && { READY=1; break; }
-		grep -q "disconnected\|denied\|failed" "$OUT/proto.log" 2>/dev/null && break
-		sleep 1
-	done
-	if [ "$READY" != "1" ]; then
-		echo "FATAL: virtual input not ready (dialog denied or timeout?)"; cat "$OUT/proto.log"; exit 1
+if [ "$BRIDGE_MODE" != "1" ]; then
+	if [ "$REUSE_PROTO" = "1" ]; then
+		vsend() { echo "$1" > "$PROTO_FIFO"; }
+	else
+		vsend() { echo "$1" >&4; }
 	fi
-	echo "      virtual input ready"
+
+	if [ "$REUSE_PROTO" != "1" ]; then
+		READY=0
+		for i in $(seq 1 180); do
+			grep -q "device resumed.*virtual keyboard" "$OUT/proto.log" 2>/dev/null && { READY=1; break; }
+			grep -q "disconnected\|denied\|failed" "$OUT/proto.log" 2>/dev/null && break
+			sleep 1
+		done
+		if [ "$READY" != "1" ]; then
+			echo "FATAL: virtual input not ready (dialog denied or timeout?)"; cat "$OUT/proto.log"; exit 1
+		fi
+		echo "      virtual input ready"
+	fi
 fi
 
 for i in $(seq 1 30); do

@@ -1,0 +1,127 @@
+# GNOME VR Bridge — VR Input Interface Protocol (v1)
+
+The bridge daemon exposes a **unix socket** for VR applications (SteamVR
+overlays, WayVR integrations, OpenVR drivers, test tools) to inject input
+into the GNOME desktop.
+
+## Connection
+
+- Socket path: `$XDG_RUNTIME_DIR/gnome-vr-bridge/input.sock`
+  (default; override with `--socket PATH` when starting the daemon)
+- Permissions: socket `0600`, directory `0700` — **only the same user** may
+  connect. This is a security boundary: anyone who can connect can control
+  the desktop. Never widen these permissions.
+- Transport: `AF_UNIX`, `SOCK_STREAM`. Multiple concurrent clients allowed
+  (max 16). Commands from different clients are applied to the same shared
+  virtual mouse/keyboard (one EIS session per daemon).
+
+## Protocol
+
+Line-based (ASCII/UTF-8, `\n` terminated). Send one command per line; the
+daemon replies with one line:
+
+- `OK` — command applied
+- `ERR <reason>` — command failed or session not ready
+- payload lines for `status` / `ping`
+
+Commands are processed in arrival order. The daemon is single-threaded:
+avoid flooding (see limitations).
+
+### Pointer
+
+| Command | Example | Notes |
+|---|---|---|
+| `abs <x> <y>` | `abs 1536 864` | Absolute move via the shared absolute-pointer device. Coordinates are in the EIS device space (see *Coordinate spaces* below). |
+| `rel <dx> <dy>` | `rel 10 -5` | Relative move via the virtual pointer device. |
+| `click [btn]` | `click` / `click right` / `click 0x111` | Press+release. `btn`: `left` (default), `right`, `middle`, `side`, `extra`, or numeric (`0x…` hex / decimal). |
+| `scroll <steps>` | `scroll 3` | Wheel steps; positive = down. Converted to libei discrete values (±120/step). |
+
+### Keyboard
+
+| Command | Example | Notes |
+|---|---|---|
+| `key <code> down\|up` | `key 42 down` | Raw evdev keycode (decimal or `0x` hex), or a key name (see below). |
+| `mod <name> down\|up` | `mod shift down` | Modifier hold: `shift`, `ctrl`/`control`, `alt`, `super`/`meta`/`cmd`. |
+| `type <text>` | `type hello world` | Types UTF-8 text; remainder of the line is the payload (spaces preserved). ASCII subset via keycode mapping with synthesized Shift; unmapped characters are skipped (reported in debug log). |
+| `hold <code\|name> <ms>` | `hold 42 500` | Hold a key for ms (capped at 2000 ms; blocks the daemon loop — keep holds short). |
+| `combo <mods...> <key>` | `combo ctrl alt t` | Press modifiers in order, press key, release key, release modifiers in reverse. |
+
+Key names: `a`–`z`, `0`–`9`, `enter`/`return`, `space`, `tab`, `esc`,
+`backspace`, `delete`, `home`, `end`, `pageup`, `pagedown`, arrows
+(`up`/`down`/`left`/`right`), `insert`, `f1`–`f12`.
+
+### Introspection
+
+| Command | Reply |
+|---|---|
+| `status` | One-line JSON: state, devices, stats, last error (see below). |
+| `ping` | `pong` |
+
+`status` JSON fields:
+
+```json
+{
+  "state": "ready",            // disconnected|connecting|eis-connecting|ready|failed
+  "awaiting_approval": false,  // true while the portal consent dialog is pending
+  "seat": "mutter default seat",
+  "uptime_s": 123,
+  "last_error": "",
+  "devices": {
+    "pointer":     {"name": "virtual pointer", "ready": true},
+    "pointer_abs": {"name": "shared virtual absolute pointer", "ready": true},
+    "keyboard":    {"name": "virtual keyboard", "ready": true}
+  },
+  "stats": {
+    "commands_total": 0, "motions": 0, "clicks": 0, "scrolls": 0,
+    "keys": 0, "typed_chars": 0, "reconnects": 0,
+    "sessions_started": 1, "errors": 0
+  },
+  "epoch": 1796847425
+}
+```
+
+## Session lifecycle & consent
+
+- On daemon start (and after every failure/reconnect), the XDG RemoteDesktop
+  portal raises a **consent dialog** ("Allow remote interaction"). Input is
+  injected only after the user clicks *Share*. The dialog waits indefinitely;
+  `status.state == "connecting"` with `awaiting_approval == true` means the
+  dialog is pending.
+- One portal session per daemon lifetime. Killing the daemon ends the session.
+- On portal/EIS failure the daemon tears down and retries with exponential
+  backoff (2 s → 30 s cap). Each retry raises a new consent dialog.
+
+## Coordinate spaces
+
+Mutter's absolute-pointer device maps its coordinates through per-monitor
+viewport regions. Depending on Mutter version/scale, `abs` coordinates may be
+interpreted in logical or physical pixels. The test harness probes candidate
+positions until the target window reports `ENTER`; production VR clients
+should either:
+
+1. prefer `rel` (relative) motions, which are space-independent, or
+2. calibrate once at startup (move to a known corner, probe a click).
+
+This is tracked as a bridge improvement item (normalize via
+`org.gnome.Mutter.DisplayConfig`).
+
+## Limitations (v1)
+
+- **Single-threaded**: `hold`/`type` block the loop briefly; avoid flooding.
+- **No TEXT capability** on Mutter 51.2's EIS seat: `type` uses keycode
+  mapping (ASCII subset). Non-ASCII text needs a keysym map extension.
+- **Sub-20 ms dual-device click bursts** can be swallowed at the window
+  gesture level (see docs/TESTING.md §1.2). VR clients should not emit
+  simultaneous clicks from multiple sources within 20 ms.
+- **One cursor**: physical and virtual pointers share the single Mutter
+  cursor; last motion wins (by design — see RESEARCH.md §2.3).
+
+## Reference client
+
+`tests/bridge-send.py` — send a command or run interactive:
+
+```bash
+tests/bridge-send.py abs 1536 864
+tests/bridge-send.py type "hello vr"
+tests/bridge-send.py --interactive
+```
