@@ -1,0 +1,4 @@
+prototype/eis-proto
+*.o
+*.so
+target/
