@@ -181,12 +181,17 @@ static void do_move(int dx, int dy)
 
 static void do_click(uint32_t button)
 {
+	do_click_hold(button, 30);
+}
+
+static void do_click_hold(uint32_t button, int hold_ms)
+{
 	write_ev(mouse_fd, EV_KEY, button, 1);
 	syn(mouse_fd);
-	msleep(30);
+	if (hold_ms > 0) msleep((unsigned)hold_ms);
 	write_ev(mouse_fd, EV_KEY, button, 0);
 	syn(mouse_fd);
-	SIMLOG("click 0x%x", button);
+	SIMLOG("click 0x%x hold=%dms", button, hold_ms);
 }
 
 static void do_scroll(int dy)
@@ -237,7 +242,12 @@ static bool run_command(char *line)
 	if (n < 1) return true;
 
 	if (!strcmp(arg1, "move") && n >= 3)      do_move(atoi(arg2), atoi(arg3));
-	else if (!strcmp(arg1, "click"))          do_click(n >= 2 ? (uint32_t)strtol(arg2, NULL, 0) : BTN_LEFT);
+	else if (!strcmp(arg1, "click"))          {
+		/* click [btn] [hold_ms] — hold_ms defaults to 30; 0 = tap */
+		uint32_t btn = (n >= 2) ? (uint32_t)strtol(arg2, NULL, 0) : BTN_LEFT;
+		int hold = (n >= 3) ? atoi(arg3) : 30;
+		do_click_hold(btn, hold);
+	}
 	else if (!strcmp(arg1, "scroll") && n >= 2) do_scroll(atoi(arg2));
 	else if (!strcmp(arg1, "type") && n >= 2) {
 		/* rejoin: type takes the rest of the line */

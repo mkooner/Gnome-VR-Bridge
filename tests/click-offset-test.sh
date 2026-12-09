@@ -35,7 +35,7 @@ vsend "click";       sleep 0.5   # left (eis)
 # offset test: sim right + eis left with varying gaps
 for gap in 0 0.01 0.05 0.1 0.2 0.5; do
 	echo "--- gap ${gap}s"
-	( psend "click 0x111"; sleep "$gap"; vsend "click" ) &
+	( psend "click 0x111 0"; sleep "$gap"; vsend "click" ) &
 	J=$!
 	wait $J
 	sleep 0.7

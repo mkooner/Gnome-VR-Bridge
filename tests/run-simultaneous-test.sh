@@ -224,8 +224,10 @@ sleep 0.4
 # C1: opposing pointer motions at the same time
 psend "move 50 0";    vsend "rel -50 0";  sleep 0.25
 psend "move -50 0";   vsend "rel 50 0";   sleep 0.25
-# C2: clicks from both sources back to back (attribution: sim=right, virt=left)
-psend "click 0x111";  vsend "click";      sleep 0.25
+# C2: clicks from both sources (attribution: sim=right, virt=left).
+# NOTE: clicks from two devices within <~30ms can be swallowed at the window
+# gesture level (docs/TESTING.md); realistic spacing delivers both reliably.
+psend "click 0x111"; sleep 0.12; vsend "click"; sleep 0.25
 # C3a: physical-path typing alone (attribution: contiguous word in entry)
 psend "type simgamma"; sleep 0.6
 # C3b: virtual-path typing alone (attribution: contiguous word in entry)
