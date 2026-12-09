@@ -30,9 +30,11 @@ phase() { # phase <name> <start|end>
 
 PROTO_PID="" SIM_PID="" OBS_PID="" TARGET_PID=""
 cleanup() {
-	[ -n "${PROTO_PID:-}" ] && echo quit >&4 2>/dev/null
 	[ -n "${SIM_PID:-}" ] && echo quit >&3 2>/dev/null
-	exec 4>&- 2>/dev/null
+	if [ "${PROTO_STARTED:-0}" = "1" ]; then
+		[ -n "${PROTO_PID:-}" ] && echo quit >&4 2>/dev/null
+		exec 4>&- 2>/dev/null
+	fi
 	exec 3>&- 2>/dev/null
 	[ -n "$TARGET_PID" ] && kill -USR1 "$TARGET_PID" 2>/dev/null
 	wait 2>/dev/null
@@ -73,34 +75,58 @@ fi
 echo "      observer running (pid $OBS_PID)"
 
 # ---------------------------------------------------------------- 3+4. input daemons
-# NOTE: opening a FIFO for reading blocks until a writer appears, so start the
-# daemons first, then open persistent writer fds (3=sim, 4=proto) to complete
-# the rendezvous. Persistent writers prevent premature EOF on the daemons.
-echo "[3/6] starting EIS virtual input daemon (eis-proto --serve)..."
-echo "[3/6] NOTE: a portal permission dialog may appear — please allow it."
-"$ROOT/prototype/eis-proto" --serve < "$PROTO_FIFO" > "$OUT/proto.log" 2>&1 &
-PROTO_PID=$!
+# The virtual input daemon can be reused if start-vr-input.sh already ran one
+# (its consent dialog waits indefinitely; the daemon holds the session for its
+# whole lifetime). Otherwise start our own (dialog appears, must be approved).
+GVRB_DIR=/tmp/opencode/gvrb
+REUSE_PROTO=0
+if [ -p "$GVRB_DIR/proto.in" ] && [ -f "$GVRB_DIR/proto.pid" ] \
+   && kill -0 "$(cat "$GVRB_DIR/proto.pid")" 2>/dev/null \
+   && grep -q "device resumed.*virtual keyboard" "$GVRB_DIR/proto.log" 2>/dev/null; then
+	REUSE_PROTO=1
+fi
+
+PROTO_STARTED=0
+if [ "$REUSE_PROTO" = "1" ]; then
+	PROTO_FIFO="$GVRB_DIR/proto.in"
+	PROTO_STARTED=0
+	echo "[3/6] reusing existing virtual input daemon (pid $(cat "$GVRB_DIR/proto.pid"))"
+else
+	echo "[3/6] starting EIS virtual input daemon (eis-proto --serve)..."
+	echo "[3/6] NOTE: a portal permission dialog may appear — please allow it."
+	# NOTE: opening a FIFO for reading blocks until a writer appears, so start
+	# the daemon first, then open a persistent writer fd (4) to complete the
+	# rendezvous. Persistent writer prevents premature EOF on the daemon.
+	"$ROOT/prototype/eis-proto" --serve < "$PROTO_FIFO" > "$OUT/proto.log" 2>&1 &
+	PROTO_PID=$!
+	PROTO_STARTED=1
+	exec 4> "$PROTO_FIFO"
+fi
 
 echo "[4/6] starting uinput simulator (kernel-path 'physical' input)..."
 "$HERE/uinput-sim" --serve < "$SIM_FIFO" > "$OUT/sim.log" 2>&1 &
 SIM_PID=$!
-
-exec 4> "$PROTO_FIFO"   # completes proto daemon's open
-exec 3> "$SIM_FIFO"     # completes sim daemon's open
+exec 3> "$SIM_FIFO"
 
 psend() { echo "$1" >&3; }
-vsend() { echo "$1" >&4; }
-
-READY=0
-for i in $(seq 1 180); do
-	grep -q "device resumed.*virtual keyboard" "$OUT/proto.log" 2>/dev/null && { READY=1; break; }
-	grep -q "disconnected\|denied\|failed" "$OUT/proto.log" 2>/dev/null && break
-	sleep 1
-done
-if [ "$READY" != "1" ]; then
-	echo "FATAL: virtual input not ready (dialog denied or timeout?)"; cat "$OUT/proto.log"; exit 1
+if [ "$REUSE_PROTO" = "1" ]; then
+	vsend() { echo "$1" > "$PROTO_FIFO"; }
+else
+	vsend() { echo "$1" >&4; }
 fi
-echo "      virtual input ready"
+
+if [ "$REUSE_PROTO" != "1" ]; then
+	READY=0
+	for i in $(seq 1 180); do
+		grep -q "device resumed.*virtual keyboard" "$OUT/proto.log" 2>/dev/null && { READY=1; break; }
+		grep -q "disconnected\|denied\|failed" "$OUT/proto.log" 2>/dev/null && break
+		sleep 1
+	done
+	if [ "$READY" != "1" ]; then
+		echo "FATAL: virtual input not ready (dialog denied or timeout?)"; cat "$OUT/proto.log"; exit 1
+	fi
+	echo "      virtual input ready"
+fi
 
 for i in $(seq 1 10); do
 	grep -q "created gvrb-sim" "$OUT/sim.log" 2>/dev/null && break
