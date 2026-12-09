@@ -31,7 +31,15 @@ rss_kb() {
 
 stat_field() {
 	python3 "$SEND" --socket "$SOCK" status 2>/dev/null |
-		python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('$1','?'))" 2>/dev/null || echo "?"
+		python3 -c "
+import json,sys
+d=json.load(sys.stdin)
+key='$1'
+if '.' in key:
+    a,b=key.split('.',1)
+    print(d.get(a,{}).get(b,'?'))
+else:
+    print(d.get(key,'?'))" 2>/dev/null || echo "?"
 }
 
 echo "=== soak test: ${MINUTES} min, socket $SOCK ===" | tee "$OUT"
@@ -65,6 +73,6 @@ FIRST_RSS=$(head -5 "$OUT" | grep -o 'rss=[0-9]*' | head -1 | cut -d= -f2)
 LAST_RSS=$(grep 'rss=' "$OUT" | tail -1 | grep -o 'rss=[0-9]*' | cut -d= -f2)
 echo "RSS: start=${FIRST_RSS}KB end=${LAST_RSS}KB (delta $((LAST_RSS - FIRST_RSS))KB)" | tee -a "$OUT"
 FINAL_STATE=$(stat_field state)
-FINAL_ERRS=$(stat_field errors)
+FINAL_ERRS=$(stat_field stats.errors)
 echo "final state=$FINAL_STATE errors=$FINAL_ERRS" | tee -a "$OUT"
 echo "log: $OUT"

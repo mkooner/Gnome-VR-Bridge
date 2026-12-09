@@ -186,7 +186,18 @@ Bugs found & fixed during Phase 3 (kept here so they stay fixed):
 `scripts/soak-test.sh` — 30 min, safe by design (relative motions + status
 polls only; no clicks/typing into arbitrary windows).
 
-SOAK_RESULT_PLACEHOLDER
+**Result: PASS — 60/60 iterations, 0 errors.**
+
+- Window: 13:28:16 → 13:58:23 (30 min 07 s); log: `/tmp/opencode/gvrb/soak-20261209-132816.log`
+- Every iteration: `state=ready`, `errors=0`; 202 commands injected total
+  (relative motions + status polls)
+- RSS: 9976 KB → 6608 KB (delta **−3368 KB** — allocator returned memory;
+  no growth, no leak)
+- Design note: the soak injects only harmless relative motions and status
+  polls (no clicks/typing), so it is safe to run unattended on a live
+  machine.
+- Daemon binary: the production Phase-3/3b build (socket + D-Bus), which is
+  also the binary re-verified 13/13 in §6.
 
 ## 8. GNOME Shell extension (Phase 4)
 
