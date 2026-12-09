@@ -142,8 +142,17 @@ fn main() {
     let mut server = match SocketServer::bind(&args.socket_path) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("gnome-vr-bridge: cannot bind socket {:?}: {e}", args.socket_path);
-            std::process::exit(1);
+            eprintln!(
+                "gnome-vr-bridge: cannot bind socket {:?}: {e}",
+                args.socket_path
+            );
+            // Exit code 3 = "another daemon is already running" — the
+            // extension supervisor recognises it and does NOT respawn.
+            std::process::exit(if e.kind() == std::io::ErrorKind::AddrInUse {
+                3
+            } else {
+                1
+            });
         }
     };
     eprintln!("[bridge] VR input socket: {:?}", args.socket_path);

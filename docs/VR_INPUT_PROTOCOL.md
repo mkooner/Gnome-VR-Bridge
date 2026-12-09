@@ -114,15 +114,20 @@ No `PropertiesChanged` signals in v1 — poll `State`/`AwaitingApproval`
 - One portal session per daemon lifetime. Killing the daemon ends the session.
 - On portal/EIS failure the daemon tears down and retries with exponential
   backoff (2 s → 30 s cap).
-- **Consent-caching semantics (verified on GNOME 51.2, 2026-12-09):**
-  - `Reconnect` within a running daemon: **no new dialog**; the session is
-    re-established in seconds (`sessions_started` increments, state cycles
+- **Consent behavior (observed on GNOME 51.2, 2026-12-09):**
+  - First daemon start of a login session: consent dialog, approval needed
+    (observed repeatedly; user clicks Share).
+  - `Reconnect` within a running daemon: **no dialog**; session re-established
+    in seconds (`sessions_started` increments, state cycles
     ready→connecting→ready).
-  - Daemon restart from the **same executable path**: **no new dialog**
-    (ready within ~5 s).
-  - Daemon started from a **different executable path** (e.g. moving the
-    binary, or dev-vs-installed copies): **a new consent dialog appears** —
-    the portal treats it as a different app.
+  - Daemon restart from the **same executable path**: **no dialog** (ready
+    within ~5 s, user not involved).
+  - Start from a **different executable path** after an approval: portal
+    window activity was logged and the session became ready within seconds —
+    whether a re-approval was needed is ambiguous (a waiting user clicking
+    fast and cached consent look identical from logs). Practical rule:
+    expect **at most one prompt per login**; don't build automation that
+    depends on a prompt NOT appearing.
 
 ## Coordinate spaces
 

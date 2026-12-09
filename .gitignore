@@ -2,3 +2,4 @@ prototype/eis-proto
 *.o
 *.so
 target/
+extension/bin/

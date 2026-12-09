@@ -2,8 +2,8 @@
 #
 # uninstall.sh — user-level removal of GNOME VR Bridge.
 #
-# Reverses everything packaging/install.sh did. Does NOT touch WayVR,
-# SteamVR, or any GNOME/system configuration beyond the items below.
+# Reverses packaging/install.sh. Does NOT touch WayVR, SteamVR, or any
+# GNOME/system configuration beyond the items below.
 #
 # Usage: ./packaging/uninstall.sh
 set -uo pipefail
@@ -13,29 +13,16 @@ UUID="gnome-vr-bridge@localhost"
 
 echo "== GNOME VR Bridge uninstaller (user-level) =="
 
-# -- systemd unit --
-# NOTE: disable unconditionally (idempotent). Do NOT gate this on a
-# `list-unit-files | grep` probe: under `pipefail`, grep -q's early exit
-# SIGPIPEs the producer and the pipeline fails even on a match (bug found
-# by the install/uninstall round-trip test — it left a dangling wants/
-# symlink behind).
-systemctl --user disable --now gnome-vr-bridge.service 2>/dev/null || true
-echo "-- unit disabled+stopped"
-rm -f "$HOME/.config/systemd/user/gnome-vr-bridge.service"
-# belt-and-braces: remove the wants symlink even if disable couldn't
-rm -f "$HOME/.config/systemd/user/graphical-session.target.wants/gnome-vr-bridge.service"
-systemctl --user daemon-reload 2>/dev/null || true
-
-# -- any running daemon (unit-managed or dev-managed) --
+# -- stop any running daemon (extension-spawned or dev-managed) --
 "$ROOT/scripts/stop-bridge.sh" 2>/dev/null || true
 if pgrep -x gnome-vr-bridge > /dev/null 2>&1; then
 	pkill -x gnome-vr-bridge 2>/dev/null || true
 	sleep 1
 	echo "-- daemon stopped"
 fi
-
-# -- binary --
-rm -f "$HOME/.local/bin/gnome-vr-bridge" && echo "-- removed ~/.local/bin/gnome-vr-bridge"
+# NOTE: disabling the shell extension would also stop an extension-spawned
+# daemon (disable() sends Quit). If the extension is still enabled, do that
+# first or log out; otherwise the daemon may linger until logout.
 
 # -- extension --
 EXT_DST="$HOME/.local/share/gnome-shell/extensions/$UUID"
@@ -55,6 +42,17 @@ print(lst)
 	gsettings set org.gnome.shell enabled-extensions "$NEW"
 	echo "-- removed from enabled-extensions"
 fi
+
+# -- remnants of older installer versions (systemd unit, ~/.local/bin) --
+if [ -e "$HOME/.config/systemd/user/gnome-vr-bridge.service" ] || \
+   [ -L "$HOME/.config/systemd/user/graphical-session.target.wants/gnome-vr-bridge.service" ]; then
+	echo "-- removing old systemd unit remnants --"
+	systemctl --user disable --now gnome-vr-bridge.service 2>/dev/null || true
+	rm -f "$HOME/.config/systemd/user/gnome-vr-bridge.service" \
+	      "$HOME/.config/systemd/user/graphical-session.target.wants/gnome-vr-bridge.service"
+	systemctl --user daemon-reload 2>/dev/null || true
+fi
+rm -f "$HOME/.local/bin/gnome-vr-bridge"
 
 echo
 echo "Uninstall complete."

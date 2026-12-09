@@ -3,13 +3,21 @@
 # The daemon must be running for the test targets:
 #   scripts/start-bridge.sh   (approve the portal consent dialog once)
 
-.PHONY: build release test dbus-test extension-test soak vr-check pw-diag install uninstall clean
+.PHONY: build release bundle test dbus-test extension-test soak vr-check pw-diag install uninstall clean
 
 build:
 	cd bridge && cargo build
 
 release:
 	cd bridge && cargo build --release
+
+# bundle: release build → stripped copy inside extension/bin (what the
+# extension spawns; installed by packaging/install.sh)
+bundle: release
+	mkdir -p extension/bin
+	cp bridge/target/release/gnome-vr-bridge extension/bin/gnome-vr-bridge
+	strip extension/bin/gnome-vr-bridge
+	ls -la extension/bin/gnome-vr-bridge
 
 test:
 	./tests/run-simultaneous-test.sh /tmp/opencode/maketest

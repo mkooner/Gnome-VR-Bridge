@@ -33,6 +33,7 @@ check "extension directory exists" test -e "$EXTDIR"
 check "metadata.json present" test -f "$EXTDIR/metadata.json"
 check "extension.js present" test -f "$EXTDIR/extension.js"
 check "icon present" test -f "$EXTDIR/icons/bridge-symbolic.svg"
+check "bundled daemon present + executable" test -x "$EXTDIR/bin/gnome-vr-bridge"
 
 echo "-- shell state --"
 INFO=$(gnome-extensions info "$UUID" 2>&1)

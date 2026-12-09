@@ -2,64 +2,69 @@
 #
 # install.sh — user-level install of GNOME VR Bridge.
 #
-# NO sudo, nothing system-wide:
-#   • binary        → ~/.local/bin/gnome-vr-bridge
-#   • extension     → ~/.local/share/gnome-shell/extensions/gnome-vr-bridge@localhost/
-#   • systemd unit  → ~/.config/systemd/user/gnome-vr-bridge.service (enable + start)
-#   • extension is added to org.gnome.shell enabled-extensions (loads at
-#     next shell restart — the shell only scans extension dirs at startup)
+# NO sudo, NO systemd, nothing system-wide. The extension is
+# self-contained: it bundles the daemon binary and spawns/supervises it
+# itself. Installing = build + copy the extension directory + register it.
+#
+#   • extension → ~/.local/share/gnome-shell/extensions/gnome-vr-bridge@localhost/
+#                 (includes bin/gnome-vr-bridge, the daemon it spawns)
+#   • registers the extension in org.gnome.shell enabled-extensions
+#     (loads at next shell restart — the shell only scans at startup)
+#
+# After install: the daemon starts automatically when the extension
+# activates (next login). Manual/dev alternative: scripts/start-bridge.sh
+# (the extension adopts an already-running daemon).
 #
 # Usage: ./packaging/install.sh
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 UUID="gnome-vr-bridge@localhost"
-BIN_DST="$HOME/.local/bin/gnome-vr-bridge"
 EXT_DST="$HOME/.local/share/gnome-shell/extensions/$UUID"
-UNIT_DST="$HOME/.config/systemd/user/gnome-vr-bridge.service"
 
-echo "== GNOME VR Bridge installer (user-level) =="
+echo "== GNOME VR Bridge installer (user-level, self-contained) =="
 
-# -- 0. make sure no other daemon instance is running (no double EIS sessions)
+# -- 0. stop any running daemon (install replaces it) --
 if [ -f /tmp/opencode/gvrb/bridge.pid ] && kill -0 "$(cat /tmp/opencode/gvrb/bridge.pid)" 2>/dev/null; then
-	echo "-- stopping dev-managed daemon (the systemd unit takes over) --"
+	echo "-- stopping dev-managed daemon --"
 	"$ROOT/scripts/stop-bridge.sh" || true
-fi
-if pgrep -x gnome-vr-bridge > /dev/null 2>&1; then
-	echo "-- stopping stray daemon(s) --"
+elif pgrep -x gnome-vr-bridge > /dev/null 2>&1; then
+	echo "-- stopping running daemon(s) --"
 	pkill -x gnome-vr-bridge || true
 	sleep 1
 fi
 
-# -- 1. build release binary --
+# -- 0b. clean up remnants of older installer versions (systemd unit,
+#         ~/.local/bin copy) so upgrades leave nothing dangling --
+if [ -e "$HOME/.config/systemd/user/gnome-vr-bridge.service" ] || \
+   [ -L "$HOME/.config/systemd/user/graphical-session.target.wants/gnome-vr-bridge.service" ]; then
+	echo "-- removing old systemd unit remnants --"
+	systemctl --user disable --now gnome-vr-bridge.service 2>/dev/null || true
+	rm -f "$HOME/.config/systemd/user/gnome-vr-bridge.service" \
+	      "$HOME/.config/systemd/user/graphical-session.target.wants/gnome-vr-bridge.service"
+	systemctl --user daemon-reload 2>/dev/null || true
+fi
+rm -f "$HOME/.local/bin/gnome-vr-bridge"
+
+# -- 1. build release binary + bundle it into the extension --
 if ! command -v cargo > /dev/null 2>&1; then
 	echo "ERROR: cargo not found — install Rust first (sudo pacman -S rust)" >&2
 	exit 1
 fi
 echo "-- building release binary (incremental) --"
 (cd "$ROOT/bridge" && cargo build --release)
-BIN_SRC="$ROOT/bridge/target/release/gnome-vr-bridge"
-[ -x "$BIN_SRC" ] || { echo "ERROR: build produced no binary" >&2; exit 1; }
+echo "-- bundling stripped daemon into extension/bin --"
+mkdir -p "$ROOT/extension/bin"
+cp "$ROOT/bridge/target/release/gnome-vr-bridge" "$ROOT/extension/bin/gnome-vr-bridge"
+strip "$ROOT/extension/bin/gnome-vr-bridge"
 
-# -- 2. binary --
-mkdir -p "$HOME/.local/bin"
-install -m 755 "$BIN_SRC" "$BIN_DST"
-echo "-- installed $BIN_DST"
-
-# -- 3. extension (real copy; must not depend on the repo) --
+# -- 2. extension (real copy; must not depend on the repo) --
 mkdir -p "$(dirname "$EXT_DST")"
 rm -rf "$EXT_DST"   # also removes a dev symlink if present
 cp -r "$ROOT/extension" "$EXT_DST"
 echo "-- installed extension → $EXT_DST"
 
-# -- 4. systemd user unit --
-mkdir -p "$HOME/.config/systemd/user"
-install -m 644 "$ROOT/packaging/gnome-vr-bridge.service" "$UNIT_DST"
-systemctl --user daemon-reload
-systemctl --user enable --now gnome-vr-bridge.service
-echo "-- unit enabled and started"
-
-# -- 5. auto-enable the extension at next login --
+# -- 3. auto-enable the extension at next login --
 CUR=$(gsettings get org.gnome.shell enabled-extensions)
 if ! grep -q "$UUID" <<< "$CUR"; then
 	NEW=$(sed "s/]$/, '$UUID']/" <<< "$CUR")
@@ -67,15 +72,15 @@ if ! grep -q "$UUID" <<< "$CUR"; then
 	echo "-- extension added to enabled-extensions"
 fi
 
-# -- 6. status --
-sleep 2
-systemctl --user --no-pager status gnome-vr-bridge.service 2>&1 | head -4 || true
+echo
+echo "Install complete. The daemon now starts automatically with the"
+echo "extension — no manual steps, no systemd."
 echo
 echo "Next steps:"
-echo "  1. Log out / log in (or reboot) to load the shell extension"
-echo "  2. On first daemon start after login, approve the portal consent dialog"
-echo "     ('Allow remote interaction' ON → Share)"
+echo "  1. Log out / log in (or reboot) so the shell loads the extension"
+echo "  2. On first start after login, approve the portal consent dialog"
+echo "     ('Allow remote interaction' ON → Share) — one click per login"
 echo "  3. Verify:  scripts/check-vr-stack.sh  &&  tests/extension-test.sh"
 echo
-echo "Manage:  systemctl --user status gnome-vr-bridge"
-echo "         journalctl --user -u gnome-vr-bridge -f"
+echo "Daemon logs: the shell journal (they inherit the shell's stderr):"
+echo "  journalctl --user -o cat | grep '\\[bridge\\]'"

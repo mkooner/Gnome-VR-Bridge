@@ -37,7 +37,22 @@ impl SocketServer {
             std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
         }
         if path.symlink_metadata().is_ok() {
-            let _ = std::fs::remove_file(path);
+            // Liveness check before stealing the path: if a live daemon is
+            // accepting on this socket, refuse to start (prevents two
+            // daemons when the extension spawns one while a manual one
+            // runs). A stale socket file (dead daemon) is removed.
+            match UnixStream::connect(path) {
+                Ok(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AddrInUse,
+                        "another gnome-vr-bridge daemon is already running \
+                         (live socket); stop it first or use --socket PATH",
+                    ));
+                }
+                Err(_) => {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
         }
         let listener = UnixListener::bind(path)?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;

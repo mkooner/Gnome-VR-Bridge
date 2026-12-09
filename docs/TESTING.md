@@ -289,15 +289,60 @@ Notes: install replaces the dev extension **symlink** with a real copy —
 the repo `extension/` remains the source of truth; re-run `install.sh`
 (after a shell restart) to pick up extension edits.
 
-## 14. Consent-caching semantics (corrected — verified on GNOME 51.2)
-
-An earlier claim ("approvals cached per login") was too broad. Verified:
+## 14. Consent behavior (observed on GNOME 51.2 — mechanism not fully pinned down)
 
 | Scenario | Dialog? |
 |---|---|
+| First daemon start of a login session | **Yes** — approval needed (observed repeatedly) |
 | `Reconnect` within a running daemon | **No** — ready <5 s |
-| Restart from the **same executable path** | **No** — ready ~5 s (Quit→restart test) |
-| Start from a **different executable path** (dev build → installed copy) | **Yes** — fresh consent required |
+| Restart from the **same executable path** | **No** — ready ~5 s (Quit→restart test, user not involved) |
+| Start from a **different executable path** after an approval | Ambiguous — portal window activity logged; ready within seconds. A fast click by a waiting user and cached consent are indistinguishable in logs. |
 
-Docs updated accordingly (VR_INPUT_PROTOCOL.md §Session lifecycle, README,
-STEAMVR_INTEGRATION.md §5 step 9).
+Practical rule: expect **at most one consent prompt per login**; don't build
+automation that depends on a prompt NOT appearing. (An earlier revision of
+this section claimed "different path → dialog, verified" — that was an
+inference from an unconfirmed user click; corrected here.)
+
+Docs referencing consent: VR_INPUT_PROTOCOL.md §Session lifecycle, README,
+STEAMVR_INTEGRATION.md §5 step 9.
+
+## 15. Architecture simplification (2026-12-09, post-Phase-7)
+
+Per user decision the **systemd user unit was removed** — the extension is
+now self-contained:
+
+- It **bundles the daemon binary** (`extension/bin/gnome-vr-bridge`,
+  stripped release build, ~3.7 MB, git-ignored; produced by `make bundle`
+  and by `install.sh`).
+- **Supervisor logic in the extension**: the 2 s status poll decides —
+  D-Bus answers → *adopt* the running daemon (never killed by the
+  extension); silent → *spawn* the bundled binary (`Gio.Subprocess`).
+- **Watchdog**: unexpected daemon exits respawn (2 s delay, max 5 per
+  enable-session; counter resets once uptime > 60 s). Daemon **exit code 3**
+  ("live socket already held — another daemon running") is never respawned;
+  the poll adopts the incumbent instead.
+- **Disable**: graceful D-Bus `Quit`, `force_exit` (SIGKILL) fallback after
+  3 s.
+- `install.sh` no longer installs a unit or a `~/.local/bin` copy; both
+  installers clean up remnants of the earlier design.
+
+**Daemon-side hardening for this** (verified standalone):
+`SocketServer::bind()` probes an existing socket path — live listener →
+refuse to start, **exit code 3**; stale socket file → remove and bind.
+Tests: double-start refusal ✅, stale-socket recovery after SIGKILL ✅,
+exit code 3 ✅ (all on the bundled binary).
+
+**GJS facts verified by probe (do not regress):**
+
+| Fact | Probe |
+|---|---|
+| `Gio.Subprocess.new(argv, flags)` — **not** `newv` (binding mismatch otherwise) | 6 |
+| GSubprocess has **no `exit` signal**; `wait_async(null, cb)` is the wait (cb fires on exit; `get_exit_status()` valid after) | 9 |
+| `GLib.child_watch_add` **races** GSubprocess reaping (ECHILD, status −1) — never combine | 8 |
+| `force_exit()` works; spawn failure throws | 6 |
+| `Gio.DBusConnection.call` requires 10 args in this GJS — avoided; proxies used instead | 10 |
+| `makeProxyWrapper` wraps only the FIRST interface of the XML | 4 |
+
+Live verification of the spawn/adopt/respawn flow pends the next shell
+restart (extension load). Everything daemon-side was re-verified without
+it (this section + §13 artifacts).

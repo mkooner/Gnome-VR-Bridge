@@ -65,21 +65,27 @@ move/click the pointer. See docs/VR_INPUT_PROTOCOL.md.
 
 ## 3. Running the stack
 
-Order (any order works; the bridge is independent of WayVR):
+The daemon normally starts **automatically**: the extension spawns its
+bundled binary at login (after `packaging/install.sh` + one shell restart).
+No manual step, no systemd.
 
 ```bash
-# 1. bridge daemon (first start after login shows the consent dialog)
-scripts/start-bridge.sh            # approve "Allow remote interaction"
-
-# 2. health checks
+# 0. health checks (daemon should show State="ready")
 scripts/check-vr-stack.sh          # bridge + WayVR config + portals
 scripts/diagnose-pipewire.sh       # capture/plumbing (docs/PIPEWIRE_DIAGNOSTICS.md)
 
-# 3. VR session (your usual flow)
+# 1. VR session (your usual flow)
 #    SteamVR → WayVR → desktop appears in headset
 ```
 
-Stop everything: `scripts/stop-bridge.sh` (WayVR/SteamVR as usual).
+Dev/manual alternative: `scripts/start-bridge.sh` runs the daemon yourself
+(first start after login may show the consent dialog); the extension adopts
+a running daemon instead of spawning its own. Stop with
+`scripts/stop-bridge.sh` — note the extension respawns a daemon *it*
+spawned; to stop an extension-spawned daemon, disable the extension (or
+`busctl --user call io.github.gnomevrbridge /io/github/gnomevrbridge
+io.github.gnomevrbridge.Service1 Quit` — but re-enabling/reloading will
+start it again).
 
 ## 4. Configuration guidance
 

@@ -1,21 +1,29 @@
-// GNOME VR Bridge — GNOME Shell extension (status & control UI).
+// GNOME VR Bridge — GNOME Shell extension (self-contained: UI + daemon supervisor).
 //
-// Talks to the gnome-vr-bridge daemon over the session bus:
-//   bus name  io.github.gnomevrbridge
-//   path      /io/github/gnomevrbridge
-//   interface io.github.gnomevrbridge.Service1
+// The extension is the whole product from the user's perspective:
+//   1. It bundles the daemon binary at bin/gnome-vr-bridge (installed by
+//      packaging/install.sh — git-ignored, built+stripped from bridge/).
+//   2. On enable it ensures a daemon is running: if the status poll answers,
+//      it ADOPTS the running daemon (script/manual-started ones are left
+//      alone); if not, it SPAWNS the bundled binary.
+//   3. While enabled it keeps a daemon alive: the 2 s status poll is the
+//      watchdog — unexpected daemon exits trigger a bounded respawn
+//      (replaces the old systemd unit's Restart=on-failure).
+//   4. It renders status (indicator + menu) and offers Reconnect /
+//      Debug-logging actions over D-Bus.
 //
-// The daemon owns the EIS portal session and the VR input socket; this
-// extension is UI only (status indicator + reconnect + debug toggle). It
-// never touches input devices itself.
+// Daemon contract the supervisor relies on (verified, docs/TESTING.md §15):
+//   - socket bind refuses a LIVE existing socket and exits with code 3
+//     ("another daemon running") → the extension does not respawn on 3
+//   - graceful shutdown (SIGTERM / D-Bus Quit) exits with code 0
+//   - D-Bus: io.github.gnomevrbridge /io/github/gnomevrbridge,
+//     interface io.github.gnomevrbridge.Service1
 //
 // Robustness rules (the shell must never crash because of this extension):
-//   - every async D-Bus callback checks `_alive` first (calls can resolve
-//     after disable())
-//   - every D-Bus interaction is wrapped; a dead daemon degrades to a
-//     "not running" state and self-heals on the next poll
-//   - proxy construction is lazy: it succeeds even when the daemon is not
-//     running, so no proxy re-creation logic is needed
+//   - every async D-Bus/subprocess callback checks `_alive`/`_shuttingDown`
+//   - every interaction is wrapped; failures degrade to menu states
+//   - on disable: graceful D-Bus Quit, force_exit fallback after 3 s;
+//     an ADOPTED (not spawned) daemon is never killed by the extension
 
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
@@ -32,6 +40,13 @@ const BUS_NAME = 'io.github.gnomevrbridge';
 const OBJ_PATH = '/io/github/gnomevrbridge';
 const IFACE = 'io.github.gnomevrbridge.Service1';
 const POLL_SECONDS = 2;
+
+// Supervisor tuning
+const BIN_RELPATH = 'bin/gnome-vr-bridge'; // bundled daemon (install.sh)
+const RESPAWN_DELAY_MS = 2000;             // pause between respawns
+const MAX_RESPAWNS = 5;                    // give up after this many (per enable)
+const QUIT_GRACE_MS = 3000;                // Quit → force_exit fallback delay
+const EXIT_ALREADY_RUNNING = 3;            // daemon exit code: live socket held
 
 const STATE_CLASSES = ['gvrb-ready', 'gvrb-waiting', 'gvrb-error', 'gvrb-off'];
 
@@ -69,7 +84,6 @@ const PropsXML = `<node>
 
 const ServiceProxy = Gio.DBusProxy.makeProxyWrapper(ServiceXML);
 const PropsProxy = Gio.DBusProxy.makeProxyWrapper(PropsXML);
-
 const BridgeIndicator = GObject.registerClass({
     GTypeName: 'GnomeVrBridgeIndicator',
 }, class BridgeIndicator extends PanelMenu.Button {
@@ -77,13 +91,22 @@ const BridgeIndicator = GObject.registerClass({
         super._init(0.0, _('GNOME VR Bridge'));
 
         this._extension = extension;
-        this._alive = true;        // false once disabled
-        this._running = false;     // daemon reachable & answered
+        this._alive = true;          // false once disabled
+        this._shuttingDown = false;  // disable() in progress
+        this._running = false;       // daemon reachable & answered
         this._pollInFlight = false;
         this._pollSource = 0;
         this._service = null;
         this._props = null;
         this._debugOn = false;
+
+        // supervisor state
+        this._spawned = false;       // true when WE spawned the daemon
+        this._daemonProc = null;     // Gio.Subprocess handle (spawned only)
+        this._procExited = true;
+        this._respawnCount = 0;
+        this._respawnSource = 0;
+        this._spawnGaveUp = false;   // exec failed hard (missing binary etc.)
 
         const iconPath = `${extension.path}/icons/bridge-symbolic.svg`;
         this._icon = new St.Icon({
@@ -148,8 +171,6 @@ const BridgeIndicator = GObject.registerClass({
                 if (!this._alive)
                     return;
                 if (error) {
-                    // construction failures are rare (lazy binding); polling
-                    // will surface the real state anyway
                     this._showNotRunning();
                     return;
                 }
@@ -185,12 +206,108 @@ const BridgeIndicator = GObject.registerClass({
                 return;
             this._onStatus(JSON.parse(json));
         } catch (e) {
-            if (this._alive)
-                this._showNotRunning();
+            if (!this._alive)
+                return;
+            // Daemon absent (or unreachable): if we don't own one and
+            // haven't given up, spawn the bundled binary. The poll then
+            // keeps running and adopts it as soon as it answers.
+            if (!this._spawned && !this._shuttingDown && !this._spawnGaveUp)
+                this._trySpawnDaemon();
+            this._showNotRunning();
         } finally {
             this._pollInFlight = false;
         }
     }
+
+    // ---- daemon supervisor ----
+
+    _trySpawnDaemon() {
+        const bin = `${this._extension.path}/${BIN_RELPATH}`;
+        let proc;
+        try {
+            // stdio inherited from the shell → daemon logs land in the journal
+            proc = Gio.Subprocess.new([bin], Gio.SubprocessFlags.NONE);
+        } catch (e) {
+            // Hard failure (missing/unexecutable binary): don't retry in a loop
+            this._spawnGaveUp = true;
+            global.logError(`gnome-vr-bridge: cannot spawn ${bin}: ${e.message}`);
+            this._setStatus(_('VR Bridge'), 'gvrb-error');
+            this._icon.opacity = 120;
+            this._detailItem.visible = false;
+            this._devicesItem.visible = false;
+            this._statsItem.visible = false;
+            this._hintItem.visible = true;
+            this._hintItem.label.set_text(
+                _('Bundled daemon missing — reinstall the extension'));
+            return;
+        }
+        this._daemonProc = proc;
+        this._spawned = true;
+        this._procExited = false;
+        this._setStatus(_('Starting daemon…'), 'gvrb-waiting');
+        this._icon.opacity = 180;
+
+        // GSubprocess has no 'exit' signal in GJS; wait_async(null, cb) is
+        // the blessed wait (verified: callback fires on exit, then
+        // get_exit_status() is valid). Do NOT combine with
+        // GLib.child_watch_add — it races the subprocess reaping (ECHILD).
+        proc.wait_async(null, () => {
+            this._procExited = true; // always mark, even mid-shutdown
+            if (!this._alive)
+                return;
+            this._onProcExited(proc);
+        });
+    }
+
+    _onProcExited(proc) {
+        this._procExited = true;
+        if (!this._alive || this._shuttingDown)
+            return;
+
+        let exitedNormal = false;
+        let code = -1;
+        try {
+            exitedNormal = proc.get_if_exited();
+            if (exitedNormal)
+                code = proc.get_exit_status();
+        } catch (e) {
+            // status unavailable — treat as abnormal
+        }
+
+        if (exitedNormal && code === EXIT_ALREADY_RUNNING) {
+            // Another daemon owns the domain; stop trying to spawn and let
+            // the poll adopt it.
+            this._spawned = false;
+            this._daemonProc = null;
+            return;
+        }
+
+        this._scheduleRespawn();
+    }
+
+    _scheduleRespawn() {
+        if (this._respawnSource)
+            return; // one pending respawn at a time
+        if (this._respawnCount >= MAX_RESPAWNS) {
+            this._spawned = false;
+            this._setStatus(_('VR Bridge'), 'gvrb-error');
+            this._icon.opacity = 120;
+            this._hintItem.visible = true;
+            this._hintItem.label.set_text(
+                _('Daemon keeps crashing — re-enable the extension to retry'));
+            return;
+        }
+        this._respawnCount += 1;
+        this._respawnSource = GLib.timeout_add(GLib.PRIORITY_DEFAULT, RESPAWN_DELAY_MS,
+            () => {
+                this._respawnSource = 0;
+                if (this._alive && !this._shuttingDown)
+                    this._trySpawnDaemon();
+                return GLib.SOURCE_REMOVE;
+            });
+    }
+
+    // ---- actions ----
 
     async _refreshDebugState() {
         if (!this._alive || !this._props)
@@ -239,6 +356,10 @@ const BridgeIndicator = GObject.registerClass({
 
     _onStatus(d) {
         this._running = true;
+        // a daemon that has been up for a while proves the respawn streak
+        // over — let future crashes be respawned again
+        if ((d.uptime_s ?? 0) > 60)
+            this._respawnCount = 0;
         const stats = d.stats ?? {};
         const devices = d.devices ?? {};
 
@@ -303,6 +424,8 @@ const BridgeIndicator = GObject.registerClass({
     }
 
     _showNotRunning() {
+        if (!this._alive)
+            return;
         this._running = false;
         this._setStatus(`${_('VR Bridge')}: ${_('daemon not running')}`, 'gvrb-off');
         this._icon.opacity = 90;
@@ -310,8 +433,8 @@ const BridgeIndicator = GObject.registerClass({
         this._devicesItem.visible = false;
         this._statsItem.visible = false;
         this._hintItem.visible = true;
-        this._hintItem.label.set_text(
-            _('Start the daemon: gnome-vr-bridge'));
+        if (!this._spawnGaveUp && this._respawnCount < MAX_RESPAWNS)
+            this._hintItem.label.set_text(_('Starting daemon…'));
         this._updateDebugLabel();
     }
 
@@ -334,11 +457,45 @@ const BridgeIndicator = GObject.registerClass({
     // ---- lifecycle ----
 
     shutdown() {
+        this._shuttingDown = true;
         this._alive = false;
         if (this._pollSource) {
             GLib.source_remove(this._pollSource);
             this._pollSource = 0;
         }
+        if (this._respawnSource) {
+            GLib.source_remove(this._respawnSource);
+            this._respawnSource = 0;
+        }
+
+        // Only a daemon WE spawned is stopped here. An adopted (external)
+        // daemon is left running — it is not ours to kill.
+        if (this._spawned && this._daemonProc && !this._procExited) {
+            const proc = this._daemonProc;
+            // graceful: ask the daemon to quit (clean EIS/session teardown)
+            if (this._service) {
+                try {
+                    this._service.QuitAsync().catch(() => {});
+                } catch (e) {
+                    // ignore — force_exit fallback below
+                }
+            }
+            // fallback: SIGKILL after the grace period if it ignored Quit
+            // (_procExited is marked by the wait_async callback even when
+            // the indicator is already shut down)
+            GLib.timeout_add(GLib.PRIORITY_DEFAULT, QUIT_GRACE_MS, () => {
+                if (!this._procExited) {
+                    try {
+                        proc.force_exit();
+                    } catch (e) {
+                        // already gone — fine
+                    }
+                }
+                return GLib.SOURCE_REMOVE;
+            });
+        }
+
+        this._daemonProc = null;
         this._service = null;
         this._props = null;
     }

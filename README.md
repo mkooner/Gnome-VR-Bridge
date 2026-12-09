@@ -20,11 +20,17 @@ line commands ──► unix socket ┌─────────────�
             (0600, per-user)  │ gnome-vr-bridge│──► portal consent ──► │   Mutter    │
 D-Bus status/control ◄────────►│  (Rust daemon) │   EIS/libei session  │ default seat│
                               └───────────────┘                       └─────────────┘
-GNOME Shell extension ◄── D-Bus (io.github.gnomevrbridge)               ▲    ▲
-                          (indicator, reconnect, debug)                 │    │
-                                          physical kbd/mouse ───────────┘    │
+GNOME Shell extension ◄──► D-Bus (io.github.gnomevrbridge)              ▲    ▲
+  spawns + supervises the daemon,                        │    │
+  indicator, status menu, reconnect/debug         physical kbd/mouse ───┘    │
                                           WayVR uinput devices ──────────────┘
 ```
+
+- **The extension is self-contained**: it bundles the daemon binary
+  (`extension/bin/`, stripped, ~3.7 MB) and supervises it — spawns it at
+  login, respawns it on crash (bounded), graceful-quit on disable. **No
+  systemd, no separate service setup.** A manually started daemon
+  (`scripts/start-bridge.sh`) is *adopted*, not duplicated.
 
 - The daemon holds a long-lived **EIS (libei) session** through the XDG
   RemoteDesktop portal. Mutter injects the resulting virtual pointer +
@@ -36,9 +42,8 @@ GNOME Shell extension ◄── D-Bus (io.github.gnomevrbridge)               �
   [docs/TESTING.md](docs/TESTING.md) §2).
 - Kernel-path devices (e.g. WayVR's uinput emulation) coexist with the EIS
   path — proven by the concurrent test suite.
-- Consent: one portal dialog per **executable path** per login session —
-  reconnects and same-path restarts don't re-ask (verified); moving the
-  binary to a new path does (verified).
+- Consent: expect **at most one portal dialog per login** (first daemon
+  start asks; reconnects and same-path restarts don't re-ask — verified).
 - The daemon supervises its session (exponential-backoff reconnect) and
   exposes status/control over D-Bus for the extension.
 
@@ -47,11 +52,11 @@ GNOME Shell extension ◄── D-Bus (io.github.gnomevrbridge)               �
 | Path | What it is |
 |---|---|
 | `bridge/` | Rust daemon: libei/liboeffis FFI, unix-socket input interface, D-Bus service (zbus), reconnect supervisor |
-| `extension/` | GNOME Shell extension (GJS): panel indicator, status menu, reconnect + debug toggle |
+| `extension/` | GNOME Shell extension (GJS): panel indicator, status menu, reconnect + debug toggle, **daemon supervisor** (bundles + spawns + respawns the daemon) |
 | `prototype/` | The C prototype that proved the EIS approach (`eis-proto`) — kept as reference |
 | `tests/` | Automated harness: uinput simulator, GTK4 test target, orchestrator, analyzer, D-Bus & extension tests |
 | `scripts/` | `start-bridge.sh`, `stop-bridge.sh`, `soak-test.sh`, `check-vr-stack.sh`, `diagnose-pipewire.sh` |
-| `packaging/` | systemd **user** unit + `install.sh` / `uninstall.sh` (user-level, no sudo) |
+| `packaging/` | `install.sh` / `uninstall.sh` — user-level only (no sudo, no systemd) |
 | `docs/` | RESEARCH, TESTING, VR_INPUT_PROTOCOL, STEAMVR_INTEGRATION, PIPEWIRE_DIAGNOSTICS |
 
 ## Quick start (development)
@@ -70,17 +75,24 @@ mouse/keyboard during the run):
 ./tests/run-simultaneous-test.sh /tmp/vrtest && python3 tests/analyze.py /tmp/vrtest
 ```
 
-## Install / uninstall (user-level, no sudo)
+## Install / uninstall (user-level — no sudo, no systemd)
 
 ```bash
-./packaging/install.sh      # binary → ~/.local/bin, extension → user ext dir,
-                            # systemd user unit enabled+started
+./packaging/install.sh      # build + bundle the daemon into the extension,
+                            # install the extension, enable it at next login
 ./packaging/uninstall.sh    # reverses everything; WayVR/SteamVR untouched
 ```
 
-After install: log out/in once (GNOME only scans extension directories at
-shell startup), approve the consent dialog on first daemon start, then run
+The extension **is** the service: it spawns and supervises its bundled
+daemon automatically (start at login, bounded respawn on crash, graceful
+quit on disable). After install: log out/in once (GNOME only scans
+extension directories at shell startup), approve the portal consent dialog
+on first start (one click per login), then verify with
 `scripts/check-vr-stack.sh` and `tests/extension-test.sh`.
+
+Dev alternative: `scripts/start-bridge.sh` runs the daemon manually — the
+extension *adopts* a running daemon instead of spawning its own (and never
+kills one it didn't spawn).
 
 ## VR integration (SteamVR + WayVR)
 
