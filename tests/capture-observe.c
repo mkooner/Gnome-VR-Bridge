@@ -167,7 +167,7 @@ static void observer_barrier_and_enable(observer_t *o)
 		if (!res) {
 			fprintf(stderr, "[observe] GetZones failed: %s\n",
 				error ? error->message : "?");
-			if (error) g_error_free(error);
+			g_clear_error(&error);
 		} else {
 			GVariant *serial_var = g_variant_get_child_value(res, 0);
 			g_variant_get(serial_var, "u", &serial);
@@ -183,7 +183,7 @@ static void observer_barrier_and_enable(observer_t *o)
 			if (!res) {
 				fprintf(stderr, "[observe] AddBarrier failed: %s\n",
 					error ? error->message : "?");
-				if (error) g_error_free(error);
+				g_clear_error(&error);
 			} else {
 				g_variant_unref(res);
 				printf("[observe] barrier added (%d,%d)-(%d,%d)\n",
@@ -199,7 +199,7 @@ static void observer_barrier_and_enable(observer_t *o)
 	if (!res) {
 		fprintf(stderr, "[observe] Enable failed: %s\n",
 			error ? error->message : "?");
-		if (error) g_error_free(error);
+		g_clear_error(&error);
 		return;
 	}
 	g_variant_unref(res);

@@ -30,17 +30,22 @@ phase() { # phase <name> <start|end>
 
 PROTO_PID="" SIM_PID="" OBS_PID="" TARGET_PID=""
 cleanup() {
-	echo quit >&4 2>/dev/null || true
-	echo quit >&3 2>/dev/null || true
-	exec 4>&- 2>/dev/null || true
-	exec 3>&- 2>/dev/null || true
-	[ -n "$TARGET_PID" ] && kill -USR1 "$TARGET_PID" 2>/dev/null || true
-	wait 2>/dev/null || true
+	[ -n "${PROTO_PID:-}" ] && echo quit >&4 2>/dev/null
+	[ -n "${SIM_PID:-}" ] && echo quit >&3 2>/dev/null
+	exec 4>&- 2>/dev/null
+	exec 3>&- 2>/dev/null
+	[ -n "$TARGET_PID" ] && kill -USR1 "$TARGET_PID" 2>/dev/null
+	wait 2>/dev/null
+	return 0
 }
 trap cleanup EXIT
 
 echo "=== GNOME VR Bridge simultaneous input test ==="
 echo "output dir: $OUT"
+
+# kill stale test targets from previous runs (they can steal focus)
+pkill -9 -f 'test-target.py' 2>/dev/null || true
+sleep 0.5
 
 # ---------------------------------------------------------------- 1. target
 echo "[1/6] starting test target window..."
@@ -55,7 +60,7 @@ fi
 echo "[2/6] starting input capture observer..."
 echo "[2/6] NOTE: during capture the cursor becomes invisible (mutter behavior);"
 echo "[2/6]       do NOT press keyboard shortcuts during the run."
-"$HERE/capture-observe" --duration 240 --barrier 100 100 101 100 \
+"$HERE/capture-observe" --duration 240 --barrier 0 800 0 900 \
 	--out "$OUT/capture.log" > "$OUT/observe.log" 2>&1 &
 OBS_PID=$!
 for i in $(seq 1 10); do
@@ -87,7 +92,7 @@ psend() { echo "$1" >&3; }
 vsend() { echo "$1" >&4; }
 
 READY=0
-for i in $(seq 1 120); do
+for i in $(seq 1 180); do
 	grep -q "device resumed.*virtual keyboard" "$OUT/proto.log" 2>/dev/null && { READY=1; break; }
 	grep -q "disconnected\|denied\|failed" "$OUT/proto.log" 2>/dev/null && break
 	sleep 1
@@ -109,17 +114,16 @@ echo "      simulator ready"
 # ---------------------------------------------------------------- 5. phases
 echo "[5/6] running input phases (do not touch mouse/keyboard!)"
 
-# Phase 0a: activate input capture by crossing the barrier with the virtual
-# absolute pointer (mutter only forwards captured events after activation)
+# Phase 0a: activate input capture by entering the barrier hit box with the
+# virtual absolute pointer (mutter only forwards captured events after a
+# barrier hit; the hit box is ~2px inside the screen edge)
 phase activate start
-vsend "abs 90 100"
-sleep 0.3
-vsend "abs 110 100"
+vsend "abs 1 850"
 sleep 1.0
 if grep -qE "MOTION|KEY|BUTTON" "$OUT/capture.log" 2>/dev/null; then
 	echo "      input capture activated (events flowing)"
 else
-	echo "      WARN: no captured events after barrier crossing — capture may not be"
+	echo "      WARN: no captured events after barrier hit — capture may not be"
 	echo "      activated; target-app checks below still validate event delivery"
 fi
 phase activate end
