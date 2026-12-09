@@ -1,19 +1,24 @@
 /*
- * capture-observe.c — Input capture observer for GNOME VR Bridge testing.
+ * capture-observe.c — Mutter InputCapture diagnostic tool.
+ *
+ * *** WARNING: MUTTER'S INPUT CAPTURE INTERCEPTS INPUT ***
+ * When an InputCapture session is active, Mutter forwards events to the
+ * capture client and returns CLUTTER_EVENT_STOP (src/core/events.c) — the
+ * events are NOT delivered to windows. Running this tool while a session is
+ * activated steals keyboard/mouse control from the user for the session's
+ * duration. It is a diagnostic/experiment tool ONLY:
+ *   - never run it as part of automated test flows by default
+ *   - never leave a session activated unattended
+ *   - the user loses input control while the barrier-hit activation is live
  *
  * Uses Mutter's org.gnome.Mutter.InputCapture D-Bus API directly (no portal
- * dialog — this is a diagnostic/test tool running as the local user).
- * Connects to the EIS fd as a libei RECEIVER and logs every input event on
- * the seat: physical devices AND EIS-emulated virtual devices, since
- * Mutter forwards all ClutterEvents through the capture session.
+ * dialog — local user, own machine). Connects to the EIS fd as a libei
+ * RECEIVER and logs every input event on the seat.
  *
- * Output format (tab-separated, monotonic ms timestamps):
+ * Output format (tab-separated, absolute CLOCK_MONOTONIC ms timestamps):
  *   <ts_ms>\tEVENT\t<device-name>\t<detail>
  *
- * EVENT is one of: MOTION, MOTION_ABS, BUTTON, KEY, SCROLL, DEVICE_ADDED,
- * DEVICE_REMOVED, SEAT_ADDED, INFO
- *
- * Build: see Makefile (needs libei-1.0, glib-2.0)
+ * Build: see Makefile (needs libei-1.0, gio-2.0)
  */
 
 #include <gio/gio.h>

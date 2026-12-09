@@ -96,24 +96,29 @@ Mutter 51.2's EIS seat). Keyboard input must therefore use raw evdev keycodes
   `Enable()`; `AddBarrier(serial, (x1,y1,x2,y2))`; `GetZones()`; `Disable()`;
   `Close()`.
 - Mutter acts as an EIS **server**: it creates `captured relative pointer` +
-  `captured keyboard` devices and forwards **every ClutterEvent on the seat**
-  (`src/core/events.c` → `meta_display_process_captured_input` →
-  `meta_input_capture_session_process_event`) — **including events generated
-  by EIS virtual devices**. One capture client therefore observes physical and
-  virtual input simultaneously. This is the observation backbone of our test
-  harness and a future bridge diagnostic feature.
-- Activation model (InputLeap-style): events only flow after a **barrier hit**.
-  Barriers must be axis-aligned segments lying exactly on a monitor edge
+  `captured keyboard` devices and forwards ClutterEvents on the seat to the
+  capture client.
+- **CRITICAL FINDING (learned the hard way): InputCapture INTERCEPTS input,
+  it is not a passive tap.** `meta_display_process_captured_input()` returning
+  TRUE makes `meta_display_handle_event()` return `CLUTTER_EVENT_STOP`
+  (`src/core/events.c:160`) — while a capture session is activated, events are
+  forwarded to the capture client and **NOT delivered to windows**. Verified
+  live: with capture active, the observer logged 106 KEY events while the
+  focused test window received zero, and the human user lost mouse/keyboard
+  control for the session duration. InputCapture exists for InputLeap-style
+  input *sharing* (input goes to a remote machine), not monitoring.
+  **Consequence for this project: the bridge must never activate input
+  capture as a side effect, and test harnesses must not use it by default.**
+- Activation model: events only flow after a **barrier hit**. Barriers must be
+  axis-aligned segments lying exactly on a monitor edge
   (`check_barrier`/`get_barrier_adjacency`); the hit box is ~2px inside the
   blocked direction (`meta-barrier-native.c`). After activation the cursor is
-  hidden (`meta_cursor_tracker_inhibit_cursor_visibility`) and a remote-access
-  handle is initialized. A `cancel-input-capture` keybinding can cancel the
-  session.
+  hidden and a remote-access handle is initialized. There is no default
+  user-facing cancel keybinding (`cancel-input-capture` is a custom trigger
+  with no default); sessions die with their owning D-Bus connection.
 - The portal exposes the same functionality
   (`org.freedesktop.portal.InputCapture` with `ConnectToEIS`, implemented by
-  xdg-desktop-portal-gnome with its own dialog). The portal path adds consent;
-  the direct Mutter path is what our *test observer* uses (local user, own
-  machine). The production bridge does not need capture at all (sender-only).
+  xdg-desktop-portal-gnome with its own dialog).
 
 ### 2.5 Screenshot policy (testing constraint) [VERIFIED in source]
 
@@ -217,8 +222,11 @@ not screenshots.
 - **Architecture**: extension (UI/status) ↔ D-Bus ↔ bridge daemon (EIS
   sender, portal session holder) ↔ VR input interface (unix socket,
   documented protocol).
-- **Testing**: three-legged observation — (a) Mutter InputCapture observer
-  logs every seat event; (b) uinput-sim provides kernel-path "physical"
-  input indistinguishable from real hardware; (c) GTK test target logs
-  delivered clicks/keys. Effect-level + pipeline-level proof without
-  screenshots.
+- **Testing**: two-legged observation — (a) uinput-sim provides kernel-path
+  "physical" input indistinguishable from real hardware; (b) the GTK test
+  target logs every delivered click/key with timestamps, giving effect-level
+  proof that both input sources reach the same focused window. Mutter
+  InputCapture was evaluated and REJECTED as an observer: it intercepts input
+  (`CLUTTER_EVENT_STOP`) instead of passively observing it (§2.4) — it steals
+  mouse/keyboard control from the user while active. It remains in the repo
+  as an opt-in, heavily-warned diagnostic (`--with-capture`).

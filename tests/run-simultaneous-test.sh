@@ -4,16 +4,31 @@
 #
 # Proves that kernel-path input (uinput-sim, indistinguishable from physical
 # hardware at the libinput level) and EIS virtual input (eis-proto) both
-# reach the same focused GNOME window at the same time, observed independently
-# by Mutter's input capture (capture-observe) and by the test target app.
+# reach the same focused GNOME window at the same time, verified by the
+# test-target app's own event log (effect-level proof).
 #
-# Usage: ./run-simultaneous-test.sh [outdir]
+# IMPORTANT: Mutter's InputCapture is deliberately NOT used here. It
+# INTERCEPTS input (meta_display_process_captured_input -> CLUTTER_EVENT_STOP)
+# instead of passively observing it — using it steals keyboard/mouse control
+# from the user for the session's duration. See docs/RESEARCH.md §2.4.
+# (capture-observe remains available as an opt-in diagnostic via
+#  --with-capture, for controlled experiments only.)
+#
+# Usage: ./run-simultaneous-test.sh [outdir] [--with-capture]
 #
 set -u
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(dirname "$HERE")"
-OUT="${1:-/tmp/opencode/simtest-$(date +%s)}"
+OUT=""
+WITH_CAPTURE=0
+for arg in "$@"; do
+	case "$arg" in
+		--with-capture) WITH_CAPTURE=1 ;;
+		*) OUT="$arg" ;;
+	esac
+done
+OUT="${OUT:-/tmp/opencode/simtest-$(date +%s)}"
 mkdir -p "$OUT"
 rm -f "$OUT"/*.log "$OUT"/*.in "$OUT"/phases.log
 
@@ -54,7 +69,7 @@ pkill -9 -f 'test-target.py' 2>/dev/null || true
 sleep 0.5
 
 # ---------------------------------------------------------------- 1. target
-echo "[1/6] starting test target window..."
+echo "[1/5] starting test target window..."
 python3 "$HERE/test-target.py" "$OUT/target.log" > "$OUT/target-stdout.log" 2>&1 &
 TARGET_PID=$!
 sleep 2.5
@@ -62,21 +77,26 @@ if ! kill -0 "$TARGET_PID" 2>/dev/null; then
 	echo "FATAL: test target failed to start"; cat "$OUT/target-stdout.log"; exit 1
 fi
 
-# ---------------------------------------------------------------- 2. observer
-echo "[2/6] starting input capture observer..."
-echo "[2/6] NOTE: during capture the cursor becomes invisible (mutter behavior);"
-echo "[2/6]       do NOT press keyboard shortcuts during the run."
-"$HERE/capture-observe" --duration 240 --barrier 0 400 0 1300 \
-	--out "$OUT/capture.log" > "$OUT/observe.log" 2>&1 &
-OBS_PID=$!
-for i in $(seq 1 10); do
-	grep -q "enabled; waiting" "$OUT/observe.log" 2>/dev/null && break
-	sleep 0.5
-done
-if ! grep -q "enabled; waiting" "$OUT/observe.log" 2>/dev/null; then
-	echo "FATAL: observer failed"; cat "$OUT/observe.log"; exit 1
+# ---------------------------------------------------------------- 2. capture (opt-in ONLY)
+if [ "$WITH_CAPTURE" = "1" ]; then
+	echo "[2/5] WARNING: --with-capture starts a Mutter InputCapture session."
+	echo "[2/5] WARNING: input capture INTERCEPTS keyboard/mouse input —"
+	echo "[2/5] WARNING: you will lose control of your mouse/keyboard while it runs!"
+	echo "[2/5] starting capture observer in 5 seconds (Ctrl-C now to abort)..."
+	sleep 5
+	"$HERE/capture-observe" --duration 240 --barrier 0 400 0 1300 \
+		--out "$OUT/capture.log" > "$OUT/observe.log" 2>&1 &
+	OBS_PID=$!
+	for i in $(seq 1 10); do
+		grep -q "enabled; waiting" "$OUT/observe.log" 2>/dev/null && break
+		sleep 0.5
+	done
+	if ! grep -q "enabled; waiting" "$OUT/observe.log" 2>/dev/null; then
+		echo "FATAL: observer failed"; cat "$OUT/observe.log"; exit 1
+	fi
+else
+	echo "[2/5] skipping input capture (intercepts input by design — see docs/RESEARCH.md)"
 fi
-echo "      observer running (pid $OBS_PID)"
 
 # ---------------------------------------------------------------- 3+4. input daemons
 # The virtual input daemon can be reused if start-vr-input.sh already ran one
@@ -93,20 +113,17 @@ PROTO_STARTED=0
 if [ "$REUSE_PROTO" = "1" ]; then
 	PROTO_FIFO="$GVRB_DIR/proto.in"
 	PROTO_STARTED=0
-	echo "[3/6] reusing existing virtual input daemon (pid $(cat "$GVRB_DIR/proto.pid"))"
+	echo "[3/5] reusing existing virtual input daemon (pid $(cat "$GVRB_DIR/proto.pid"))"
 else
-	echo "[3/6] starting EIS virtual input daemon (eis-proto --serve)..."
-	echo "[3/6] NOTE: a portal permission dialog may appear — please allow it."
-	# NOTE: opening a FIFO for reading blocks until a writer appears, so start
-	# the daemon first, then open a persistent writer fd (4) to complete the
-	# rendezvous. Persistent writer prevents premature EOF on the daemon.
+	echo "[3/5] starting EIS virtual input daemon (eis-proto --serve)..."
+	echo "[3/5] NOTE: a portal permission dialog may appear — please allow it."
 	"$ROOT/prototype/eis-proto" --serve < "$PROTO_FIFO" > "$OUT/proto.log" 2>&1 &
 	PROTO_PID=$!
 	PROTO_STARTED=1
 	exec 4> "$PROTO_FIFO"
 fi
 
-echo "[4/6] starting uinput simulator (kernel-path 'physical' input)..."
+echo "[4/5] starting uinput simulator (kernel-path 'physical' input)..."
 "$HERE/uinput-sim" --serve < "$SIM_FIFO" > "$OUT/sim.log" 2>&1 &
 SIM_PID=$!
 exec 3> "$SIM_FIFO"
@@ -118,21 +135,7 @@ else
 	vsend() { echo "$1" >&4; }
 fi
 
-if [ "$REUSE_PROTO" = "1" ]; then
-	# daemon exists; it may still be waiting for consent dialog approval
-	READY=0
-	for i in $(seq 1 180); do
-		grep -q "device resumed.*virtual keyboard" "$GVRB_DIR/proto.log" 2>/dev/null && { READY=1; break; }
-		kill -0 "$(cat "$GVRB_DIR/proto.pid")" 2>/dev/null || break
-		sleep 1
-	done
-	if [ "$READY" != "1" ]; then
-		echo "FATAL: virtual input daemon not ready (consent dialog pending?)"
-		cat "$GVRB_DIR/proto.log" 2>/dev/null
-		exit 1
-	fi
-	echo "      virtual input ready (reused daemon)"
-else
+if [ "$REUSE_PROTO" != "1" ]; then
 	READY=0
 	for i in $(seq 1 180); do
 		grep -q "device resumed.*virtual keyboard" "$OUT/proto.log" 2>/dev/null && { READY=1; break; }
@@ -154,29 +157,27 @@ if ! grep -q "created gvrb-sim" "$OUT/sim.log" 2>/dev/null; then
 fi
 echo "      simulator ready"
 
-# ---------------------------------------------------------------- 5. phases
-echo "[5/6] running input phases (do not touch mouse/keyboard!)"
-
-# Phase 0a: activate input capture by entering the barrier hit box with the
-# virtual absolute pointer. The barrier spans logical y 400-1300 on the left
-# edge; the sweep covers both logical and physical (scale 1.25) coordinate
-# interpretations of the EIS absolute pointer. Mutter only forwards captured
-# events after a barrier hit.
-phase activate start
-for y in 500 650 800 950 1100 1250; do
-	vsend "abs 1 $y"
-	sleep 0.15
-done
-sleep 1.0
-if grep -qE "MOTION|KEY|BUTTON" "$OUT/capture.log" 2>/dev/null; then
-	echo "      input capture activated (events flowing)"
-else
-	echo "      WARN: no captured events after barrier sweep — capture may not be"
-	echo "      activated; target-app checks below still validate event delivery"
+# activate capture now that the virtual input daemon can drive the barrier hit
+if [ "$WITH_CAPTURE" = "1" ]; then
+	echo "      activating input capture via barrier sweep..."
+	phase activate start
+	for y in 500 650 800 950 1100 1250; do
+		vsend "abs 1 $y"
+		sleep 0.15
+	done
+	sleep 1.0
+	if grep -qE "MOTION|KEY|BUTTON" "$OUT/capture.log" 2>/dev/null; then
+		echo "      input capture activated (events flowing — INPUT IS INTERCEPTED)"
+	else
+		echo "      WARN: no captured events after barrier sweep"
+	fi
+	phase activate end
 fi
-phase activate end
 
-# Phase 0: park the virtual cursor at screen center (over the test window)
+# ---------------------------------------------------------------- 5. phases
+echo "[5/5] running input phases (do not touch mouse/keyboard!)"
+
+# Phase 0: park the virtual cursor at screen center (inside the big test window)
 phase setup start
 vsend "abs 1536 864"
 sleep 0.5
@@ -205,7 +206,7 @@ phase both start
 # C0: focus probe — a key typed by the virtual path must reach the target
 vsend "type zz"
 sleep 0.4
-# C1: opposing pointer motions at the same time (attribution: dx sign)
+# C1: opposing pointer motions at the same time
 psend "move 50 0";    vsend "rel -50 0";  sleep 0.25
 psend "move -50 0";   vsend "rel 50 0";   sleep 0.25
 # C2: clicks from both sources back to back (attribution: sim=right, virt=left)
@@ -214,7 +215,7 @@ psend "click 0x111";  vsend "click";      sleep 0.25
 psend "type simgamma"; sleep 0.6
 # C3b: virtual-path typing alone (attribution: contiguous word in entry)
 vsend "type vrtdelta"; sleep 0.6
-# C3c: BOTH type simultaneously (attribution: >=4 KEYs in the tight window)
+# C3c: BOTH type simultaneously (attribution: >=4 KEYs, same-ms interleaving)
 psend "type xx" & J1=$!
 vsend "type yy" & J2=$!
 wait $J1 $J2
@@ -231,12 +232,10 @@ phase both end
 
 echo "      phases complete"
 
-# ---------------------------------------------------------------- 6. finish
+# ---------------------------------------------------------------- finish
 echo "[6/6] collecting results..."
 sleep 1
 kill -USR1 "$TARGET_PID" 2>/dev/null || true
-sleep 0.5
-kill "$OBS_PID" 2>/dev/null || true
 sleep 0.5
 
 echo
