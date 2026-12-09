@@ -108,9 +108,12 @@ class Target:
         click = Gtk.GestureClick()
         click.set_button(0)  # all buttons
 
-        def on_pressed(_gesture, n_press, x, y):
+        def on_pressed(gesture, n_press, x, y):
             self.clicks += 1
-            btn = {1: "left", 2: "middle", 3: "right"}.get(n_press, f"btn{n_press}")
+            # n_press is the press COUNT (1=single); the BUTTON comes from
+            # the gesture's current-button property (1=left,2=middle,3=right)
+            button = gesture.get_current_button()
+            btn = {1: "left", 2: "middle", 3: "right"}.get(button, f"btn{button}")
             self.log("CLICK", f"x={int(x)} y={int(y)} button={btn} count={self.clicks}")
             self.update_label()
 
