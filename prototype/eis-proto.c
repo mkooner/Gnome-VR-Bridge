@@ -540,6 +540,7 @@ static bool devices_ready_for(proto_t *p, const command_t *c)
 
 int main(int argc, char **argv)
 {
+	setvbuf(stdout, NULL, _IOLBF, 0); /* line-buffered: logs must stream when redirected */
 	proto_t p = {0};
 	command_t cmd = {0};
 	uint64_t timeout_s = 60;

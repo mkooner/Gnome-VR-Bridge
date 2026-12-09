@@ -313,6 +313,7 @@ static void handle_event(observer_t *o, struct ei_event *ev)
 
 int main(int argc, char **argv)
 {
+	setvbuf(stdout, NULL, _IOLBF, 0); /* line-buffered: logs must stream when redirected */
 	observer_t o = {0};
 	const char *out_path = NULL;
 	uint64_t duration_s = 30;

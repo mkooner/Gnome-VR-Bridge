@@ -36,7 +36,11 @@ cleanup() {
 		exec 4>&- 2>/dev/null
 	fi
 	exec 3>&- 2>/dev/null
-	[ -n "$TARGET_PID" ] && kill -USR1 "$TARGET_PID" 2>/dev/null
+	[ -n "$OBS_PID" ] && kill "$OBS_PID" 2>/dev/null
+	if [ -n "$TARGET_PID" ]; then
+		kill -USR1 "$TARGET_PID" 2>/dev/null
+		( sleep 1.5; kill -9 "$TARGET_PID" 2>/dev/null ) &
+	fi
 	wait 2>/dev/null
 	return 0
 }
@@ -141,12 +145,12 @@ else
 	echo "      virtual input ready"
 fi
 
-for i in $(seq 1 10); do
+for i in $(seq 1 30); do
 	grep -q "created gvrb-sim" "$OUT/sim.log" 2>/dev/null && break
 	sleep 0.5
 done
 if ! grep -q "created gvrb-sim" "$OUT/sim.log" 2>/dev/null; then
-	echo "FATAL: uinput simulator failed"; cat "$OUT/sim.log"; exit 1
+	echo "FATAL: uinput simulator failed"; echo "--- sim.log:"; cat "$OUT/sim.log"; exit 1
 fi
 echo "      simulator ready"
 

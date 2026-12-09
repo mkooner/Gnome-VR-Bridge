@@ -253,6 +253,7 @@ static bool run_command(char *line)
 
 int main(int argc, char **argv)
 {
+	setvbuf(stdout, NULL, _IOLBF, 0); /* line-buffered: logs must stream when redirected */
 	bool serve = false;
 	uint64_t duration_s = 0; /* 0 = run commands then exit */
 

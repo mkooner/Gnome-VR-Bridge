@@ -54,6 +54,8 @@ class Target:
         self.log("INFO", "termination signal received; dumping state")
         self.dump_state()
         self.app.quit()
+        # hard-exit fallback: app.quit() alone has proven unreliable here
+        GLib.timeout_add(500, lambda: os._exit(0))
         return GLib.SOURCE_REMOVE
 
     def dump_state(self):
