@@ -144,6 +144,28 @@ class Target:
         kc.connect("key-released", on_key_released)
         win.add_controller(kc)
 
+        # pointer enter/leave/motion tracking — tells the orchestrator when
+        # the cursor is over this window and where (window-local coords)
+        mc = Gtk.EventControllerMotion.new()
+        self._last_motion_log = 0
+
+        def on_enter(_c, x, y):
+            self.log("ENTER", f"x={int(x)} y={int(y)}")
+
+        def on_leave(_c):
+            self.log("LEAVE", "-")
+
+        def on_motion(_c, x, y):
+            now = mono_ms()
+            if now - self._last_motion_log >= 200:
+                self._last_motion_log = now
+                self.log("MOTION", f"x={int(x)} y={int(y)}")
+
+        mc.connect("enter", on_enter)
+        mc.connect("leave", on_leave)
+        mc.connect("motion", on_motion)
+        win.add_controller(mc)
+
         win.connect("destroy", lambda *_: self.dump_state())
         win.present()
         self.log("INFO", "window presented")

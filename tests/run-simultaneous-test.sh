@@ -177,10 +177,25 @@ fi
 # ---------------------------------------------------------------- 5. phases
 echo "[5/5] running input phases (do not touch mouse/keyboard!)"
 
-# Phase 0: park the virtual cursor at screen center (inside the big test window)
+# Phase 0: park the virtual cursor inside the test window.
+# Probe a few candidate positions (covers logical vs physical coordinate
+# interpretations of the EIS absolute pointer) until the window sees ENTER.
 phase setup start
-vsend "abs 1536 864"
-sleep 0.5
+ENTERED=0
+for pos in "1536 864" "1229 691" "1920 1080" "768 432" "2304 1296"; do
+	vsend "abs $pos"
+	sleep 0.4
+	if grep -q "ENTER" "$OUT/target.log" 2>/dev/null; then
+		ENTERED=1
+		break
+	fi
+done
+if [ "$ENTERED" = "1" ]; then
+	echo "      cursor is over the test window (ENTER logged)"
+else
+	echo "      WARN: cursor never entered the test window — clicks may miss"
+fi
+sleep 0.3
 phase setup end
 
 # Phase A: kernel-path input ONLY (simulated physical mouse + keyboard)
