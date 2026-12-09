@@ -114,6 +114,10 @@ No `PropertiesChanged` signals in v1 — poll `State`/`AwaitingApproval`
 - One portal session per daemon lifetime. Killing the daemon ends the session.
 - On portal/EIS failure the daemon tears down and retries with exponential
   backoff (2 s → 30 s cap). Each retry raises a new consent dialog.
+- **Verified (GNOME 51.2)**: a `Reconnect` (or a failure-triggered retry)
+  within the same login session does **not** re-raise the dialog — the portal
+  caches the approval, and the session is re-established in seconds
+  (`sessions_started` increments, state cycles ready→connecting→ready).
 
 ## Coordinate spaces
 

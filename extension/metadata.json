@@ -1,0 +1,9 @@
+{
+  "uuid": "gnome-vr-bridge@localhost",
+  "name": "GNOME VR Bridge",
+  "description": "Status and control for the gnome-vr-bridge daemon — SteamVR/WayVR virtual input into GNOME Wayland via EIS.",
+  "shell-version": [
+    "51"
+  ],
+  "version": 1
+}

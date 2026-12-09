@@ -1,0 +1,23 @@
+/* GNOME VR Bridge — menu state colors.
+ * Applied to St.Label actors inside popup menu items. */
+
+.gvrb-ready {
+    color: #33d17a;
+}
+
+.gvrb-waiting {
+    color: #f5c211;
+}
+
+.gvrb-error {
+    color: #f66151;
+}
+
+.gvrb-off {
+    color: #9a9996;
+}
+
+.gvrb-dim {
+    color: #b0b0b0;
+    font-size: 0.9em;
+}
