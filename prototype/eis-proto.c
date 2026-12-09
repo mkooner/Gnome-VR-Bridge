@@ -77,15 +77,18 @@ typedef struct {
 	int eis_fd;            /* fd from portal, owned by oeffis (do not close) */
 
 	struct ei_seat *seat;
-	struct ei_device *pointer;    /* device with pointer capability */
+	struct ei_device *pointer;    /* device with relative pointer capability */
+	struct ei_device *pointer_abs; /* device with absolute pointer capability */
 	struct ei_device *keyboard;   /* device with keyboard capability */
 	bool pointer_ready;
+	bool pointer_abs_ready;
 	bool keyboard_ready;
 	uint32_t emulate_seq;
 
 	bool connected_to_eis;
 	bool quit;
 	int exit_code;
+	bool serve;           /* long-lived mode: commands from stdin */
 
 	command_t cmd;
 	bool cmd_sent;
@@ -157,7 +160,7 @@ static void start_emulating(proto_t *p, struct ei_device *d)
 static bool cmd_needs_pointer(const command_t *c)
 {
 	return c->kind == CMD_CIRCLE || c->kind == CMD_CLICK || c->kind == CMD_SCROLL ||
-	       c->kind == CMD_ABS || c->kind == CMD_REL || c->kind == CMD_SOAK;
+	       c->kind == CMD_REL || c->kind == CMD_SOAK;
 }
 static bool cmd_needs_keyboard(const command_t *c)
 {
@@ -230,15 +233,19 @@ static void run_command(proto_t *p)
 	case CMD_SCROLL:
 		if (ptr) do_scroll(p, ptr, c->scroll_dy);
 		break;
-	case CMD_ABS:
-		if (ptr && ei_device_has_capability(ptr, EI_DEVICE_CAP_POINTER_ABSOLUTE)) {
-			ei_device_pointer_motion_absolute(ptr, c->abs_x, c->abs_y);
-			ei_device_frame(ptr, ei_now(p->ei));
+	case CMD_ABS: {
+		struct ei_device *ap = p->pointer_abs;
+		if (ap && ei_device_has_capability(ap, EI_DEVICE_CAP_POINTER_ABSOLUTE)) {
+			ei_device_pointer_motion_absolute(ap, c->abs_x, c->abs_y);
+			ei_device_frame(ap, ei_now(p->ei));
 			printf("[proto] abs move %.0f,%.0f\n", c->abs_x, c->abs_y);
-		} else if (ptr) {
+		} else if (ap) {
 			printf("[proto] device lacks absolute capability\n");
+		} else {
+			printf("[proto] no absolute pointer device available\n");
 		}
 		break;
+	}
 	case CMD_REL:
 		if (ptr) {
 			ei_device_pointer_motion(ptr, c->rel_x, c->rel_y);
@@ -362,7 +369,9 @@ static void handle_ei_event(proto_t *p, struct ei_event *ev)
 	case EI_EVENT_DEVICE_ADDED: {
 		struct ei_device *d = ei_event_get_device(ev);
 		log_device(d, "device added");
-		if (ei_device_has_capability(d, EI_DEVICE_CAP_POINTER) && !p->pointer)
+		if (ei_device_has_capability(d, EI_DEVICE_CAP_POINTER_ABSOLUTE) && !p->pointer_abs)
+			p->pointer_abs = d;
+		else if (ei_device_has_capability(d, EI_DEVICE_CAP_POINTER) && !p->pointer)
 			p->pointer = d;
 		if (ei_device_has_capability(d, EI_DEVICE_CAP_KEYBOARD) && !p->keyboard)
 			p->keyboard = d;
@@ -371,16 +380,18 @@ static void handle_ei_event(proto_t *p, struct ei_event *ev)
 	case EI_EVENT_DEVICE_REMOVED: {
 		struct ei_device *d = ei_event_get_device(ev);
 		printf("[proto] device removed '%s'\n", ei_device_get_name(d));
-		if (d == p->pointer)  { p->pointer = NULL;  p->pointer_ready = false; }
-		if (d == p->keyboard) { p->keyboard = NULL; p->keyboard_ready = false; }
+		if (d == p->pointer)     { p->pointer = NULL;     p->pointer_ready = false; }
+		if (d == p->pointer_abs) { p->pointer_abs = NULL; p->pointer_abs_ready = false; }
+		if (d == p->keyboard)    { p->keyboard = NULL;    p->keyboard_ready = false; }
 		break;
 	}
 	case EI_EVENT_DEVICE_RESUMED: {
 		struct ei_device *d = ei_event_get_device(ev);
 		log_device(d, "device resumed");
 		start_emulating(p, d);
-		if (d == p->pointer)  p->pointer_ready = true;
-		if (d == p->keyboard) p->keyboard_ready = true;
+		if (d == p->pointer)     p->pointer_ready = true;
+		if (d == p->pointer_abs) p->pointer_abs_ready = true;
+		if (d == p->keyboard)    p->keyboard_ready = true;
 		break;
 	}
 	case EI_EVENT_DEVICE_PAUSED:
@@ -395,6 +406,122 @@ static void handle_ei_event(proto_t *p, struct ei_event *ev)
 }
 
 /* ---------------------------------------------------------------- */
+/* Serve mode: long-lived session, commands from stdin                */
+/* ---------------------------------------------------------------- */
+
+static const struct { char c; uint32_t code; } ascii_map[] = {
+	{'a',30},{'b',48},{'c',46},{'d',32},{'e',18},{'f',33},{'g',34},{'h',35},
+	{'i',23},{'j',36},{'k',37},{'l',38},{'m',50},{'n',49},{'o',24},{'p',25},
+	{'q',16},{'r',19},{'s',31},{'t',20},{'u',22},{'v',47},{'w',17},{'x',45},
+	{'y',21},{'z',44},
+	{'0',11},{'1',2},{'2',3},{'3',4},{'4',5},{'5',6},{'6',7},{'7',8},{'8',9},{'9',10},
+	{' ',57},{'\n',28},{'\t',15},{'-',12},{'=',13},{'[',26},{']',27},{'\\',43},
+	{';',39},{'\'',40},{'`',41},{',',51},{'.',52},{'/',53},
+};
+
+static uint32_t char_to_code(char c, bool *shift)
+{
+	*shift = false;
+	if (c >= 'A' && c <= 'Z') { *shift = true; c = c - 'A' + 'a'; }
+	for (size_t i = 0; i < sizeof(ascii_map)/sizeof(ascii_map[0]); i++)
+		if (ascii_map[i].c == c)
+			return ascii_map[i].code;
+	return 0;
+}
+
+static void serve_type(proto_t *p, struct ei_device *kb, const char *text)
+{
+	for (const char *t = text; *t; t++) {
+		bool shift = false;
+		uint32_t code = char_to_code(*t, &shift);
+		if (!code) continue;
+		if (shift) ei_device_keyboard_key(kb, KEY_LSHIFT, true);
+		ei_device_keyboard_key(kb, code, true);
+		ei_device_keyboard_key(kb, code, false);
+		if (shift) ei_device_keyboard_key(kb, KEY_LSHIFT, false);
+	}
+	ei_device_frame(kb, ei_now(p->ei));
+}
+
+static void serve_circle(proto_t *p, double seconds)
+{
+	struct ei_device *d = p->pointer;
+	if (!d || !p->pointer_ready) { printf("[proto-srv] no pointer for circle\n"); return; }
+	uint64_t end = now_ms() + (uint64_t)(seconds * 1000);
+	double ang = 0;
+	while (now_ms() < end && !p->quit) {
+		ang += 0.15;
+		ei_device_pointer_motion(d, 6.0 * cos(ang + 1.5708), 6.0 * sin(ang + 1.5708));
+		ei_device_frame(d, ei_now(p->ei));
+		msleep(16);
+	}
+}
+
+static void serve_command(proto_t *p, char *line)
+{
+	char arg[64] = {0};
+	double a = 0, b = 0;
+	int n = sscanf(line, "%63s %lf %lf", arg, &a, &b);
+	uint64_t t = now_ms(); /* absolute monotonic ms since boot */
+	printf("[proto-srv] %llu ms cmd: %s\n", (unsigned long long)t, line);
+	fflush(stdout);
+
+	bool ptr_ok = (p->pointer && p->pointer_ready) || (p->pointer_abs && p->pointer_abs_ready);
+	bool kb_ok = p->keyboard && p->keyboard_ready;
+	struct ei_device *ptr = p->pointer ? p->pointer : p->pointer_abs;
+
+	if (!strcmp(arg, "quit")) { p->quit = true; return; }
+	if (!ptr_ok && !kb_ok) { printf("[proto-srv] devices not ready, dropping\n"); return; }
+
+	if (!strcmp(arg, "rel") && n >= 3) {
+		if (p->pointer && p->pointer_ready) {
+			ei_device_pointer_motion(p->pointer, a, b);
+			ei_device_frame(p->pointer, ei_now(p->ei));
+		}
+	} else if (!strcmp(arg, "abs") && n >= 3) {
+		if (p->pointer_abs && p->pointer_abs_ready) {
+			ei_device_pointer_motion_absolute(p->pointer_abs, a, b);
+			ei_device_frame(p->pointer_abs, ei_now(p->ei));
+		} else {
+			printf("[proto-srv] no absolute pointer\n");
+		}
+	} else if (!strcmp(arg, "click")) {
+		uint32_t btn = (n >= 2) ? (uint32_t)a : BTN_LEFT;
+		if (ptr) {
+			ei_device_button_button(ptr, btn, true);
+			ei_device_button_button(ptr, btn, false);
+			ei_device_frame(ptr, ei_now(p->ei));
+		}
+	} else if (!strcmp(arg, "scroll") && n >= 2) {
+		if (ptr) {
+			ei_device_scroll_discrete(ptr, 0, (int32_t)a);
+			ei_device_frame(ptr, ei_now(p->ei));
+		}
+	} else if (!strcmp(arg, "key") && n >= 2) {
+		bool press = strstr(line, "down") != NULL;
+		if (kb_ok) {
+			ei_device_keyboard_key(p->keyboard, (uint32_t)a, press);
+			ei_device_frame(p->keyboard, ei_now(p->ei));
+		}
+	} else if (!strcmp(arg, "type")) {
+		char *rest = strchr(line, ' ');
+		if (rest && kb_ok) serve_type(p, p->keyboard, rest + 1);
+	} else if (!strcmp(arg, "hold") && n >= 3) {
+		if (kb_ok) {
+			ei_device_keyboard_key(p->keyboard, (uint32_t)a, true);
+			ei_device_frame(p->keyboard, ei_now(p->ei));
+			msleep((unsigned)b);
+			ei_device_keyboard_key(p->keyboard, (uint32_t)a, false);
+			ei_device_frame(p->keyboard, ei_now(p->ei));
+		}
+	} else if (!strcmp(arg, "circle") && n >= 2) {
+		serve_circle(p, a);
+	} else {
+		printf("[proto-srv] unknown command: %s\n", line);
+	}
+}
+
+/* ---------------------------------------------------------------- */
 /* Main loop                                                          */
 /* ---------------------------------------------------------------- */
 
@@ -402,6 +529,8 @@ static bool devices_ready_for(proto_t *p, const command_t *c)
 {
 	if (c->kind == CMD_LIST)
 		return p->seat != NULL; /* just enumerate */
+	if (c->kind == CMD_ABS)
+		return p->pointer_abs && p->pointer_abs_ready;
 	if (cmd_needs_pointer(c) && !(p->pointer && p->pointer_ready))
 		return false;
 	if (cmd_needs_keyboard(c) && !(p->keyboard && p->keyboard_ready))
@@ -422,7 +551,8 @@ int main(int argc, char **argv)
 	for (int i = 1; i < argc; i++) {
 		const char *a = argv[i];
 		#define NEED() do { if (i + 1 >= argc) { fprintf(stderr, "missing arg for %s\n", a); return 2; } } while (0)
-		if (!strcmp(a, "--list"))            cmd.kind = CMD_LIST;
+		if (!strcmp(a, "--serve"))   { p.serve = true; }
+		else if (!strcmp(a, "--list"))            cmd.kind = CMD_LIST;
 		else if (!strcmp(a, "--circle"))  { NEED(); cmd.kind = CMD_CIRCLE; cmd.seconds = atof(argv[++i]); }
 		else if (!strcmp(a, "--soak"))    { NEED(); cmd.kind = CMD_SOAK;  cmd.seconds = atof(argv[++i]); }
 		else if (!strcmp(a, "--click"))   { NEED(); cmd.kind = CMD_CLICK; cmd.button = (uint32_t)strtol(argv[++i], NULL, 0); }
@@ -442,9 +572,9 @@ int main(int argc, char **argv)
 		else { fprintf(stderr, "unknown arg: %s\n", a); return 2; }
 		#undef NEED
 	}
-	if (cmd.kind == CMD_LIST && argc == 1) { fprintf(stderr, "specify a command\n"); return 2; }
+	if (cmd.kind == CMD_LIST && argc == 1 && !p.serve) { fprintf(stderr, "specify a command\n"); return 2; }
 	p.cmd = cmd;
-	p.timeout_ms = timeout_s * 1000;
+	p.timeout_ms = p.serve ? 0 : timeout_s * 1000;
 	p.keepalive_ms = keepalive_s * 1000;
 	p.start_ms = now_ms();
 	p.next_click_ms = p.start_ms + 2000;
@@ -459,25 +589,32 @@ int main(int argc, char **argv)
 
 	/* --- EIS context created once we have the fd --- */
 	int ei_fd = -1;
-	struct pollfd pfds[2];
+	struct pollfd pfds[3];
 	int nfds = 1;
 	pfds[0].fd = oeffis_get_fd(p.oeffis);
 	pfds[0].events = POLLIN;
 	pfds[1].fd = -1;
+	pfds[2].fd = -1;
+
+	if (p.serve) {
+		pfds[2].fd = 0; /* stdin */
+		pfds[2].events = POLLIN;
+		nfds = 3;
+		printf("[proto] serve mode: commands from stdin\n");
+	}
 
 	bool cmd_executed = false;
 	bool animated_done = false;
 
 	while (!p.quit) {
 		uint64_t elapsed = now_ms() - p.start_ms;
-		if (elapsed > p.timeout_ms) {
+		if (p.timeout_ms > 0 && elapsed > p.timeout_ms) {
 			fprintf(stderr, "[proto] timeout after %llums\n", (unsigned long long)elapsed);
 			p.exit_code = 3;
 			break;
 		}
 
-		pfds[0].revents = 0;
-		if (nfds == 2) pfds[1].revents = 0;
+		for (int i = 0; i < nfds; i++) pfds[i].revents = 0;
 
 		int ret = poll(pfds, nfds, 100);
 		if (ret < 0 && errno != EINTR) { perror("poll"); break; }
@@ -500,7 +637,7 @@ int main(int argc, char **argv)
 						ei_fd = ei_get_fd(p.ei);
 						pfds[1].fd = ei_fd;
 						pfds[1].events = POLLIN;
-						nfds = 2;
+						if (nfds < 2) nfds = 2;
 						printf("[proto] EIS backend fd=%d registered\n", ei_fd);
 					}
 					break;
@@ -518,7 +655,7 @@ int main(int argc, char **argv)
 		}
 
 		/* EIS events */
-		if (nfds == 2 && (pfds[1].revents & POLLIN)) {
+		if (pfds[1].fd >= 0 && (pfds[1].revents & POLLIN)) {
 			ei_dispatch(p.ei);
 			struct ei_event *ev;
 			while ((ev = ei_get_event(p.ei)) != NULL) {
@@ -526,6 +663,21 @@ int main(int argc, char **argv)
 				ei_event_unref(ev);
 			}
 		}
+
+		/* serve mode: read commands from stdin */
+		if (p.serve && (pfds[2].revents & POLLIN)) {
+			char line[512];
+			if (fgets(line, sizeof(line), stdin)) {
+				line[strcspn(line, "\n")] = 0;
+				if (line[0])
+					serve_command(&p, line);
+			} else {
+				p.quit = true; /* stdin EOF */
+			}
+		}
+
+		if (p.serve)
+			continue;
 
 		/* run one-shot commands once devices are ready */
 		if (!cmd_executed && p.cmd.kind != CMD_LIST &&
@@ -566,8 +718,9 @@ int main(int argc, char **argv)
 
 	/* cleanup */
 	if (p.ei) {
-		if (p.pointer && p.pointer_ready)  ei_device_stop_emulating(p.pointer);
-		if (p.keyboard && p.keyboard_ready) ei_device_stop_emulating(p.keyboard);
+		if (p.pointer && p.pointer_ready)     ei_device_stop_emulating(p.pointer);
+		if (p.pointer_abs && p.pointer_abs_ready) ei_device_stop_emulating(p.pointer_abs);
+		if (p.keyboard && p.keyboard_ready)   ei_device_stop_emulating(p.keyboard);
 		ei_disconnect(p.ei);
 		ei_unref(p.ei);
 	}
