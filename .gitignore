@@ -3,3 +3,7 @@ prototype/eis-proto
 *.so
 target/
 extension/bin/
+
+# Python bytecode
+__pycache__/
+*.pyc
