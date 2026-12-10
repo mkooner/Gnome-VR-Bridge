@@ -25,7 +25,8 @@ use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use openvr::{init as vr_init, ApplicationType, ControllerAxis, ControllerState,
-            TrackedControllerRole};
+            System, TrackedControllerRole, TrackedDeviceIndex, TrackingUniverseOrigin};
+use openvr::system::{Event, EventInfo};
 
 // ---------------------------------------------------------------- config
 
@@ -345,6 +346,55 @@ fn bridge_socket() -> String {
     }
 }
 
+// ------------------------------------------------------- study logging
+
+/// Study logging (laser-pointing-mode research): the forwarder already reads
+/// controller state every frame; on top of that, dump (a) every OpenVR event
+/// and (b) a 5 Hz pose snapshot (HMD + both controllers: position + forward
+/// axis) to stdout. The daemon-spawned forwarder inherits the journal, so a
+/// normal VR session captures exactly the data needed to build the
+/// laser→screen mapping (which mechanism SteamVR exposes: mouse events with
+/// screen coordinates, or poses that must be mapped geometrically).
+/// Purely observational — never affects forwarding.
+
+fn study_event(t_ms: u64, ev: &EventInfo) {
+    // high-frequency/noise events carry no laser information
+    match ev.event {
+        Event::TrackedDeviceUpdated | Event::PropertyChanged(_) => return,
+        _ => {}
+    }
+    let detail = match &ev.event {
+        Event::MouseMove(m) | Event::MouseButtonDown(m) | Event::MouseButtonUp(m) => {
+            format!("pos=({:.4},{:.4}) btn={}", m.position.0, m.position.1, m.button)
+        }
+        Event::ScrollDiscrete(s) | Event::ScrollSmooth(s) => {
+            format!("delta=({:.3},{:.3}) scale={:.2}", s.delta.0, s.delta.1, s.viewportscale)
+        }
+        Event::ButtonPress(c) | Event::ButtonUnpress(c)
+        | Event::ButtonTouch(c) | Event::ButtonUntouch(c) => {
+            format!("btn={}", c.button)
+        }
+        other => format!("{other:?}"),
+    };
+    println!("[study] t={t_ms} ev dev={} {detail}", ev.tracked_device_index.0);
+}
+
+fn study_poses(sys: &System, left: Option<TrackedDeviceIndex>,
+               right: Option<TrackedDeviceIndex>, t_ms: u64) {
+    let poses = sys.device_to_absolute_tracking_pose(TrackingUniverseOrigin::Standing, 0.0);
+    let fmt = |p: &openvr::TrackedDevicePose| -> String {
+        if !p.pose_is_valid() {
+            return "invalid".into();
+        }
+        let m = p.device_to_absolute_tracking(); // m[row][col]; translation = col 3
+        format!("pos=({:.3},{:.3},{:.3}) fwd=({:.3},{:.3},{:.3})",
+                m[0][3], m[1][3], m[2][3], -m[0][2], -m[1][2], -m[2][2])
+    };
+    let l = left.map(|i| fmt(&poses[i.0 as usize])).unwrap_or_else(|| "n/a".into());
+    let r = right.map(|i| fmt(&poses[i.0 as usize])).unwrap_or_else(|| "n/a".into());
+    println!("[study] t={t_ms} pose hmd={} L={} R={}", fmt(&poses[0]), l, r);
+}
+
 // ---------------------------------------------------------------- live mode
 
 /// `vr-forward forward` — read the live SteamVR controller state and forward
@@ -402,10 +452,13 @@ pub fn run_forward() {
 
     println!("[forward] bridge ready; controllers left={left:?} right={right:?}");
     println!("[forward] mapping: right-stick=pointer  R2/L2=hold button (tap=click, double-tap=double-click, hold+stick=drag)  R1/L1(grip)=right-click  left-stick=scroll  (Ctrl-C to stop)");
+    println!("[study] event + 5 Hz pose logging active — data lands in the journal: grep '\\[study\\]'");
 
     let mut fwd = Forwarder::new(Config::default());
     let mut last = Instant::now();
     let mut last_beat = Instant::now();
+    let study_t0 = Instant::now();
+    let mut last_pose_log = Instant::now();
     let mut ncmd = 0u64;
     let mut warned_no_state = false;
 
@@ -428,6 +481,15 @@ pub fn run_forward() {
         last = now;
         let ls = left.and_then(|i| sys.controller_state(i));
         let rs = right.and_then(|i| sys.controller_state(i));
+
+        // ---- study logging (laser-mode research; observational only) ----
+        while let Some(ev) = sys.poll_next_event() {
+            study_event(study_t0.elapsed().as_millis() as u64, &ev);
+        }
+        if now.duration_since(last_pose_log) >= Duration::from_millis(200) {
+            last_pose_log = now;
+            study_poses(&sys, left, right, study_t0.elapsed().as_millis() as u64);
+        }
 
         if ls.is_none() && rs.is_none() && !warned_no_state {
             eprintln!("[forward] WARNING: controller_state() is None for both hands — the \
