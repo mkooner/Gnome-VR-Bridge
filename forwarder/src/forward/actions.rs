@@ -72,6 +72,10 @@ pub const ACTION_MANIFEST: &str = r#"{
 /// sticks = joystick (position), L2/R2 = trigger (analog pull),
 /// L1/R1 = trigger (digital click).
 pub const BINDINGS_PSVR2: &str = r#"{
+  "name": "GNOME VR Bridge PSVR2 bindings",
+  "description": "Desktop pointer/click mapping on the PS VR2 Sense (gnome-vr-bridge).",
+  "controller_type": "playstation_vr2_sense",
+  "options": {},
   "bindings": {
     "/actions/main": {
       "sources": [
@@ -297,6 +301,20 @@ mod tests {
         assert!(!m["actions"].as_array().map_or(true, Vec::is_empty));
         assert!(!b["bindings"]["/actions/main"]["sources"]
             .as_array().map_or(true, Vec::is_empty));
+    }
+
+    /// Regression: SteamVR rejects a binding file without a top-level
+    /// `controller_type` member ("Binding config missing required
+    /// 'controller_type' member") — every action then reads zero. The
+    /// manifest's default_bindings controller_type is NOT a substitute.
+    #[test]
+    fn bindings_file_declares_controller_type_at_top_level() {
+        let b: serde_json::Value = serde_json::from_str(BINDINGS_PSVR2).unwrap();
+        assert_eq!(b["controller_type"].as_str().unwrap(), "playstation_vr2_sense");
+        // and the manifest must reference the same controller type
+        let m: serde_json::Value = serde_json::from_str(ACTION_MANIFEST).unwrap();
+        assert_eq!(m["default_bindings"][0]["controller_type"].as_str().unwrap(),
+                   "playstation_vr2_sense");
     }
 
     #[test]

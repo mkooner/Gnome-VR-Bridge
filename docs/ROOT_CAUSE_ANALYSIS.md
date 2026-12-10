@@ -95,16 +95,27 @@ mask the symptom (and hiding is explicitly not an acceptable fix here);
 copying coordinates between "two pointers" is not applicable — there is one
 pointer.
 
-**The correct fix (NOT YET IMPLEMENTED): laser-pointing mode** — drive the
-single shared pointer (via the bridge) to the laser's hit point on the
-desktop, so the burned-in cursor and SteamVR's overlay coincide and clicks
-land where the user aims. The mechanism (do SteamVR `VREvent_Mouse*` events
-carry usable desktop-view coordinates, or must the hit be computed from
-controller/HMD poses + the virtual screen geometry?) is decided by the study
-data the forwarder now logs during normal sessions (events + 5 Hz poses,
-commit `1d75db0`). Session A/B data was inconclusive for this question
-(A: controllers tracked but laser-as-mouse usage not confirmed; B:
-controllers asleep). Next VR session settles it.
+**The fix (IMPLEMENTED 2026-12-10, pending live-VR verification):
+laser-pointing mode** — drive the single shared pointer (via the bridge) to
+where the laser points, so the burned-in cursor and SteamVR's overlay
+coincide and clicks land where the user aims.
+
+Mechanism, settled by the 16:03 session's study data (233k events):
+**zero `VREvent_Mouse*` events fired** while the laser moved in the desktop
+view — SteamVR's laser overlay is drawn internally by vrcompositor from
+controller poses and never exported as OpenVR mouse events. So the hit had
+to be computed from **poses + geometry**, not from events. Implementation
+(`forwarder/src/forward/laser.rs`): a direction-only ("air mouse") angular
+map — the controller's pointing direction (−Z column of its OpenVR pose
+matrix) relative to the head's yaw frame, ±40° cone → full screen width,
+aspect-corrected vertically, EMA-smoothed, deadband-gated, emitted as
+`abs <x> <y>` in physical pixels. Direction-only (not ray/plane
+intersection) on purpose: a true ray from the controller's position would
+put the pointer below center for a chest-height hold (parallax). The
+screen's physical resolution comes from the daemon
+(`bridge/src/screen.rs`, Mutter `DisplayConfig.GetCurrentState`, live-
+verified: 3840×2160 @1.25). Right-stick relative motion remains as the
+automatic fallback (tracking lost / no geometry / `GNOME_VR_LASER=0`).
 
 ## Live verification achieved TODAY (no VR session needed)
 
@@ -153,13 +164,66 @@ Tooling fixes made along the way (committed):
 ## Remaining work (ordered)
 
 1. **VR session** (user launches SteamVR; controllers awake — PS button):
-   verify the action-API fix end-to-end (`INPUT CONFIRMED` + clicks land),
-   and collect the study data (events + poses while moving the laser in the
-   desktop view) that decides the laser-pointing mechanism.
-2. **Implement laser-pointing mode** in `vr-forward` (GNOME cursor follows
-   the laser hit point) — the actual one-cursor fix; pending (1)'s data.
+   verify end-to-end — journal markers `action API live` → `LASER mode:` →
+   `INPUT CONFIRMED` → beats with `laser=(x,y)`; then human-oracle check:
+   point the controller → the GNOME cursor follows the laser direction;
+   trigger click lands under the cursor (not at the physical mouse's
+   position). One trigger press must produce exactly one click in the
+   daemon's stats (settles whether any second click source exists — see
+   §click-source forensics below).
+2. Tune from the session's study data (`hit=` values in `[study]` pose
+   lines): cone angle, smoothing, deadband.
 3. Shell restart at user convenience → extension diagnostics service loads
    (focus/pointer readouts for automated non-text-app verification).
 4. Optional: full `run-app-matrix-test.sh` regression (XWayland delivery,
    drag, scroll, stuck-key cleanup) — its assumptions are valid at the
    current 3072×1728 logical resolution.
+
+## Update 2026-12-10 (later session) — binding bug + click-source forensics
+
+**The 16:03 session's all-zeros, explained.** The action-API plumbing was
+alive (`action API live`, manifest remembered by SteamVR), but every action
+read zero all session. The SteamVR log shows why:
+
+```
+[Workshop] [Load] Failed to parse action binding config .../bindings_psense.json:
+Binding config missing required 'controller_type' member
+```
+
+SteamVR requires `controller_type` **inside the binding file itself** — the
+manifest's `default_bindings` entry is not a substitute. The binding never
+loaded, so every action read zero and the forwarder forwarded nothing
+(`cmds=0` all session; daemon `commands_total` accounted for by status
+queries only). Fixed: top-level `controller_type` (+ name/description/
+options, mirroring the driver's own accepted binding files) + regression
+test `bindings_file_declares_controller_type_at_top_level`.
+
+**Click-source forensics (the "clicks worked at the desktop mouse"
+observation).** The user observed a trigger press producing a click at the
+physical mouse's position while our forwarder demonstrably sent nothing.
+Exhaustive sweep for any other injector into the session:
+
+- `vrserver`, `vrcompositor`: zero `uinput`/`XTEST`/`ydotool`/`libei`/`ei_`
+  strings — no injection primitives in the SteamVR binaries.
+- PSVR2 driver (`driver_monado_psvr2.so`, libmonado): zero `ydotool`/
+  `uinput`/`evdev`/`BTN_LEFT` references; no desktop-pointer code.
+- `ydotoold` runs (system, boot-time) but has **no clients** (socket pair
+  is the daemon's own).
+- No WayVR/vrmonitor processes; launcher mentions ydotool only re WayVR.
+
+Conclusion: no inspectable component outside our daemon can inject clicks.
+The observed click most plausibly came from SteamVR's dashboard/vrcompositor
+consuming the trigger through its own `lasermouse` binding (the driver
+ships one; it loaded successfully for our app's legacy path) acting on the
+shared pointer — but this could not be confirmed from logs, and it is now
+moot for correctness: the new design logs every click our forwarder sends
+(daemon `stats.clicks`), so the next session settles whether a second
+source exists (one press → exactly one click).
+
+**Why "VR moves one cursor, clicks work on the other" was inevitable
+before this fix:** the laser cursor is a VR-space rendering with no click
+state and no pointer behind it; the only real pointer is the shared one the
+physical mouse drives; our input never moved that pointer (stick-only
+mapping + dead action reads), so every click landed wherever the mouse
+happened to be. Laser mode removes the divergence at the source: the laser
+now *is* the pointer's driver.

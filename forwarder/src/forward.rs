@@ -2,7 +2,15 @@
 //!
 //! The mapping is derived from the driver's own input profiles and legacy
 //! binding (docs/PSVR2_INPUT_SURFACE.md):
-//!   * right stick   → `axis[0]`   → relative pointer motion (velocity)
+//!   * right controller POINTING DIRECTION → absolute pointer position
+//!     (LASER mode, default; `forward::laser`) — the single shared GNOME
+//!     cursor follows the laser, so clicks land where the laser points.
+//!     Root-cause fix for "two cursors, clicks on the wrong one"
+//!     (docs/ROOT_CAUSE_ANALYSIS.md §two-cursors). Right-stick relative
+//!     motion is the automatic fallback (laser off / tracking lost / no
+//!     screen geometry); `GNOME_VR_LASER=0` forces stick mode.
+//!   * right stick   → `axis[0]`   → relative pointer motion (velocity;
+//!     only used when the laser hit is unavailable)
 //!   * triggers R2/L2 → `axis[1]`  → held left button (faithful mouse
 //!                                    semantics): pull past `click_on`
 //!                                    presses, release below `click_off`
@@ -21,6 +29,7 @@
 //! synthetic states, so the pipeline can be tested without a VR session.
 
 mod actions;
+mod laser;
 
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -88,6 +97,10 @@ pub struct Config {
 
     // --- keys: face buttons (empty = unbound by default) ---
     pub key_map: Vec<KeyBind>,
+
+    // --- laser pointing: controller direction → absolute pointer ---
+    pub laser_enabled: bool,
+    pub laser: laser::LaserCfg,
 }
 
 impl Default for Config {
@@ -114,6 +127,8 @@ impl Default for Config {
             scroll_steps: 1,
             scroll_y_invert: false,
             key_map: Vec::new(),
+            laser_enabled: true,
+            laser: laser::LaserCfg::default(),
         }
     }
 }
@@ -186,11 +201,32 @@ impl Forwarder {
         now: Instant,
         dt: Duration,
     ) -> Vec<String> {
+        self.step_with_laser(left, right, now, dt, None)
+    }
+
+    /// Like [`step`], plus an optional laser hit in physical pixels
+    /// (`forward::laser`). When present it REPLACES the right-stick
+    /// relative pointer for this frame: the single shared pointer is moved
+    /// absolutely to where the laser points, so clicks land there instead
+    /// of at the physical mouse's position. Emitted FIRST so a trigger
+    /// click in the same frame lands at the updated position. When None
+    /// (laser mode off, tracking lost, or pointing away), the stick
+    /// fallback maps the pointer as before.
+    pub fn step_with_laser(
+        &mut self,
+        left: Option<&ControllerState>,
+        right: Option<&ControllerState>,
+        now: Instant,
+        dt: Duration,
+        laser_hit: Option<(f64, f64)>,
+    ) -> Vec<String> {
         let mut cmds = Vec::new();
         let dt_s = dt.as_secs_f32();
 
-        // pointer: right stick axis[0] -> rel
-        if let Some(rs) = right {
+        // pointer: laser absolute when available, else right stick -> rel
+        if let Some((x, y)) = laser_hit {
+            cmds.push(format!("abs {x:.1} {y:.1}"));
+        } else if let Some(rs) = right {
             if let Some(c) = self.pointer_cmd(rs, dt_s) {
                 cmds.push(c);
             }
@@ -382,7 +418,8 @@ fn study_event(t_ms: u64, ev: &EventInfo) {
 }
 
 fn study_poses(sys: &System, left: Option<TrackedDeviceIndex>,
-               right: Option<TrackedDeviceIndex>, t_ms: u64) {
+               right: Option<TrackedDeviceIndex>, t_ms: u64,
+               laser_hit: Option<(f64, f64)>) {
     let poses = sys.device_to_absolute_tracking_pose(TrackingUniverseOrigin::Standing, 0.0);
     let fmt = |p: &openvr::TrackedDevicePose| -> String {
         if !p.pose_is_valid() {
@@ -394,7 +431,18 @@ fn study_poses(sys: &System, left: Option<TrackedDeviceIndex>,
     };
     let l = left.map(|i| fmt(&poses[i.0 as usize])).unwrap_or_else(|| "n/a".into());
     let r = right.map(|i| fmt(&poses[i.0 as usize])).unwrap_or_else(|| "n/a".into());
-    println!("[study] t={t_ms} pose hmd={} L={} R={}", fmt(&poses[0]), l, r);
+    let hit = laser_hit.map(|(x, y)| format!("({x:.0},{y:.0})")).unwrap_or("-".into());
+    println!("[study] t={t_ms} pose hmd={} L={} R={} hit={}", fmt(&poses[0]), l, r, hit);
+}
+
+/// Extract `screen.phys_w/phys_h` from a daemon status JSON (None when the
+/// daemon has not reported geometry yet — e.g. an older daemon build).
+fn parse_screen(status: &str) -> Option<(f64, f64)> {
+    let v: serde_json::Value = serde_json::from_str(status).ok()?;
+    let s = v.get("screen")?;
+    let w = s.get("phys_w")?.as_u64()? as f64;
+    let h = s.get("phys_h")?.as_u64()? as f64;
+    if w > 0.0 && h > 0.0 { Some((w, h)) } else { None }
 }
 
 // ---------------------------------------------------------------- live mode
@@ -419,6 +467,11 @@ pub fn run_forward() {
         eprintln!("-> approve the portal consent dialog / wait for state=ready");
         std::process::exit(1);
     }
+    // Screen geometry from the daemon (which reads Mutter DisplayConfig):
+    // laser mode maps controller direction → physical pixels, so it needs
+    // the real resolution. Missing → stick-pointer fallback until a status
+    // retry delivers it (see the 5 s beat).
+    let mut screen: Option<(f64, f64)> = parse_screen(&st);
 
     let ctx = match unsafe { vr_init(ApplicationType::Other) } {
         Ok(c) => c,
@@ -453,7 +506,7 @@ pub fn run_forward() {
     }
 
     println!("[forward] bridge ready; controllers left={left:?} right={right:?}");
-    println!("[forward] mapping: right-stick=pointer  R2/L2=hold button (tap=click, double-tap=double-click, hold+stick=drag)  R1/L1(grip)=right-click  left-stick=scroll  (Ctrl-C to stop)");
+    println!("[forward] buttons: R2/L2=hold button (tap=click, double-tap=double-click, hold+stick=drag)  R1/L1(grip)=right-click  left-stick=scroll  (Ctrl-C to stop)");
     println!("[study] event + 5 Hz pose logging active — data lands in the journal: grep '\\[study\\]'");
 
     // Input read path: the action API (IVRInput). The legacy
@@ -479,7 +532,33 @@ pub fn run_forward() {
     let mut first_sample_logged = false;
     let mut input_confirmed = false;
 
-    let mut fwd = Forwarder::new(Config::default());
+    let mut cfg = Config::default();
+    // env override: GNOME_VR_LASER=0|off → stick-pointer mode (fallback)
+    if std::env::var("GNOME_VR_LASER")
+        .map(|v| v == "0" || v.eq_ignore_ascii_case("off"))
+        .unwrap_or(false)
+    {
+        cfg.laser_enabled = false;
+    }
+    let mut laser_ptr = laser::LaserPointer::new();
+    let laser_cfg = cfg.laser; // Copy, for use after cfg moves into Forwarder
+    let laser_wanted = cfg.laser_enabled;
+    let mut laser_active = laser_wanted && screen.is_some();
+    if laser_active {
+        let (sw, sh) = screen.unwrap();
+        println!("[forward] LASER mode: right-controller direction → absolute pointer \
+                  (cone ±{:.0}°, screen {}x{} px, EMA {:.2}, deadband {:.1}px) — the \
+                  GNOME cursor follows the laser; clicks land where it points",
+                 cfg.laser.cone_half_deg, sw as u32, sh as u32,
+                 cfg.laser.smooth_alpha, cfg.laser.deadband_px);
+    } else if cfg.laser_enabled {
+        eprintln!("[forward] WARNING: laser mode requested but the daemon reports no \
+                   screen geometry — stick-pointer fallback until a status retry \
+                   delivers it");
+    } else {
+        println!("[forward] laser mode disabled (GNOME_VR_LASER) — right-stick pointer");
+    }
+    let mut fwd = Forwarder::new(cfg);
     let mut last = Instant::now();
     let mut last_beat = Instant::now();
     let study_t0 = Instant::now();
@@ -524,13 +603,42 @@ pub fn run_forward() {
             ),
         };
 
+        // ---- laser pointing: controller direction → absolute pointer ----
+        // The single shared pointer is moved to where the laser points, so
+        // clicks land there (root-cause fix for "clicks work on the other
+        // cursor"). Invalid/lost tracking → None → stick fallback this frame.
+        let mut laser_hit: Option<(f64, f64)> = None;
+        if laser_active {
+            let (sw, sh) = screen.unwrap();
+            let poses = sys.device_to_absolute_tracking_pose(
+                TrackingUniverseOrigin::Standing, 0.0);
+            let mut hm = None;
+            let mut cm = None;
+            if poses[0].pose_is_valid() {
+                hm = Some(poses[0].device_to_absolute_tracking());
+            }
+            if let Some(ri) = right {
+                if poses[ri.0 as usize].pose_is_valid() {
+                    cm = Some(poses[ri.0 as usize].device_to_absolute_tracking());
+                }
+            }
+            match (hm, cm) {
+                (Some(h), Some(c)) => {
+                    laser_hit = laser_ptr.step(&h, &c, sw, sh, &laser_cfg);
+                }
+                _ => laser_ptr.invalid_streak += 1,
+            }
+            laser_ptr.reset_smoothing();
+        }
+
         // ---- study logging (laser-mode research; observational only) ----
         while let Some(ev) = sys.poll_next_event() {
             study_event(study_t0.elapsed().as_millis() as u64, &ev);
         }
         if now.duration_since(last_pose_log) >= Duration::from_millis(200) {
             last_pose_log = now;
-            study_poses(&sys, left, right, study_t0.elapsed().as_millis() as u64);
+            study_poses(&sys, left, right, study_t0.elapsed().as_millis() as u64,
+                        laser_hit);
         }
 
         if ls.is_none() && rs.is_none() && !warned_no_state {
@@ -602,7 +710,7 @@ pub fn run_forward() {
 
         // 2) map this frame and send (buffering state-critical commands
         //    while the session is paused)
-        for c in fwd.step(ls.as_ref(), rs.as_ref(), now, dt) {
+        for c in fwd.step_with_laser(ls.as_ref(), rs.as_ref(), now, dt, laser_hit) {
             // state-critical: a dropped click loses input; a dropped key
             // down/up or button down/up can STICK state in Mutter
             let critical = c.starts_with("click") || c.starts_with("key")
@@ -649,20 +757,44 @@ pub fn run_forward() {
         }
 
         if last_beat.elapsed() >= Duration::from_secs(5) {
+            // laser mode needs screen geometry; retry the status when the
+            // daemon did not have it at forwarder startup
+            if screen.is_none() && laser_wanted {
+                if let Ok(r) = bridge.send("status") {
+                    if let Some(s) = parse_screen(&r) {
+                        screen = Some(s);
+                        laser_active = true;
+                        println!("[forward] screen geometry acquired {}x{} — LASER mode \
+                                  active (cone ±{:.0}°)", s.0 as u32, s.1 as u32,
+                                 laser_cfg.cone_half_deg);
+                    }
+                }
+            }
+            let laser_desc = if !laser_wanted {
+                "off".to_string()
+            } else if !laser_active {
+                "no-screen".to_string()
+            } else {
+                match laser_ptr.last_hit {
+                    Some((x, y)) => format!("({x:.0},{y:.0})"),
+                    None => format!("invalid×{}", laser_ptr.invalid_streak),
+                }
+            };
             match &action_sample {
                 Some(s) => println!(
                     "[forward] {:>4}s cmds={ncmd} src=actions \
                      trig=({:.2},{:.2}) ptr=({:.2},{:.2}) scr=({:.2},{:.2}) \
-                     click={}/{} pending={} suppressed={}",
+                     click={}/{} pending={} suppressed={} laser={}",
                     last_beat.elapsed().as_secs(), s.trigger_r, s.trigger_l,
                     s.pointer.x, s.pointer.y, s.scroll.x, s.scroll.y,
-                    s.click_r, s.click_l, pending.len(), suppressed),
+                    s.click_r, s.click_l, pending.len(), suppressed, laser_desc),
                 None => {
                     let lp = ls.map(|s| s.packet_num).unwrap_or(0);
                     let rp = rs.map(|s| s.packet_num).unwrap_or(0);
                     println!("[forward] {:>4}s cmds={ncmd} packets L={lp} R={rp} \
-                              pending={} suppressed={suppressed}",
-                             last_beat.elapsed().as_secs(), pending.len());
+                              pending={} suppressed={} laser={}",
+                             last_beat.elapsed().as_secs(), pending.len(), suppressed,
+                             laser_desc);
                 }
             }
             last_beat = Instant::now();

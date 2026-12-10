@@ -12,11 +12,12 @@ mod eis;
 mod eis_ffi;
 mod keycode;
 mod protocol;
+mod screen;
 mod socket;
 mod vrwatch;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use eis::{EisSession, SessionState};
@@ -89,7 +90,7 @@ fn execute_command(session: &mut EisSession, server: &mut SocketServer,
         Err(e) => return format!("ERR {e}\n"),
     };
     match cmd {
-        Command::Status => format!("{}\n", add_vr_forward(session.status_json(), vrwatch)),
+        Command::Status => format!("{}\n", add_screen(add_vr_forward(session.status_json(), vrwatch))),
         Command::Ping => "pong\n".into(),
         other => {
             if session.state != SessionState::Ready {
@@ -165,6 +166,49 @@ fn add_vr_forward(mut json: serde_json::Value,
                   w: &vrwatch::VrForwardSupervisor) -> serde_json::Value {
     let (state, pid) = w.status();
     json["vr_forward"] = serde_json::json!({ "state": state, "pid": pid });
+    json
+}
+
+// ---- screen geometry (for the forwarder's laser mode) ----
+
+static SCREEN: OnceLock<Mutex<Option<screen::ScreenInfo>>> = OnceLock::new();
+
+fn screen_cell() -> &'static Mutex<Option<screen::ScreenInfo>> {
+    SCREEN.get_or_init(|| Mutex::new(None))
+}
+
+fn lock_screen() -> std::sync::MutexGuard<'static, Option<screen::ScreenInfo>> {
+    screen_cell().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Query Mutter once and cache the result (called at startup; failures are
+/// retried lazily by `add_screen` on each status request).
+fn refresh_screen() {
+    if let Some(info) = screen::query() {
+        *lock_screen() = Some(info);
+        eprintln!("[bridge] screen: {}x{} @{}x (Mutter DisplayConfig)",
+                  info.phys_w, info.phys_h, info.scale);
+    } else {
+        eprintln!("[bridge] screen geometry unavailable (no session bus?); \
+                   laser mode will fall back until a status retry succeeds");
+    }
+}
+
+/// Attach `screen` to a status JSON; queries Mutter lazily when not cached.
+fn add_screen(mut json: serde_json::Value) -> serde_json::Value {
+    let cur = *lock_screen();
+    let cur = match cur {
+        Some(c) => Some(c),
+        None => screen::query().inspect(|i| {
+            eprintln!("[bridge] screen (late): {}x{} @{}x", i.phys_w, i.phys_h, i.scale);
+            *lock_screen() = Some(*i);
+        }),
+    };
+    json["screen"] = match cur {
+        Some(s) => serde_json::json!({
+            "phys_w": s.phys_w, "phys_h": s.phys_h, "scale": s.scale }),
+        None => serde_json::Value::Null,
+    };
     json
 }
 
@@ -256,6 +300,7 @@ fn main() {
     let max_backoff = Duration::from_secs(30);
 
     eprintln!("[bridge] started (pid {})", std::process::id());
+    refresh_screen();
 
     while !SHUTDOWN.load(Ordering::SeqCst) {
         // ---- D-Bus commands (Reconnect / SetDebug / Quit) ----
@@ -419,7 +464,7 @@ fn main() {
         // ---- push status snapshot to D-Bus thread (every 2 s or on change) ----
         if state_changed || last_status_push.elapsed() >= Duration::from_secs(2) {
             last_status_push = Instant::now();
-            let status = add_vr_forward(session.status_json(), &vrwatch);
+            let status = add_screen(add_vr_forward(session.status_json(), &vrwatch));
             let snap = dbus::StatusSnapshot {
                 state: session.state.as_str().to_string(),
                 awaiting_approval: session.awaiting_approval(),
