@@ -13,6 +13,7 @@ mod eis_ffi;
 mod keycode;
 mod protocol;
 mod socket;
+mod vrwatch;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -80,14 +81,15 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn execute_command(session: &mut EisSession, server: &mut SocketServer,
-                   client_idx: usize, line: &str) -> String {
+                   client_idx: usize, line: &str,
+                   vrwatch: &vrwatch::VrForwardSupervisor) -> String {
     session.stats.commands_total += 1;
     let cmd = match protocol::parse_line(line) {
         Ok(c) => c,
         Err(e) => return format!("ERR {e}\n"),
     };
     match cmd {
-        Command::Status => format!("{}\n", session.status_json()),
+        Command::Status => format!("{}\n", add_vr_forward(session.status_json(), vrwatch)),
         Command::Ping => "pong\n".into(),
         other => {
             if session.state != SessionState::Ready {
@@ -155,6 +157,15 @@ fn execute_command(session: &mut EisSession, server: &mut SocketServer,
             }
         }
     }
+}
+
+/// Attach the forwarder state to a status JSON (shared by the socket
+/// `status` command and the D-Bus snapshot — one source of truth).
+fn add_vr_forward(mut json: serde_json::Value,
+                  w: &vrwatch::VrForwardSupervisor) -> serde_json::Value {
+    let (state, pid) = w.status();
+    json["vr_forward"] = serde_json::json!({ "state": state, "pid": pid });
+    json
 }
 
 /// Inject up-events for everything a client left held (R6 cleanup on
@@ -234,6 +245,9 @@ fn main() {
 
     let mut session = EisSession::new(args.debug);
     session.start();
+
+    // SteamVR watcher: runs `vr-forward` exactly while the VR runtime lives
+    let mut vrwatch = vrwatch::VrForwardSupervisor::new();
 
     let mut last_state = session.state;
     let mut drops_seen: u64 = 0;
@@ -368,7 +382,7 @@ fn main() {
                         release_held(&mut session, keys, buttons);
                         break;
                     }
-                    let resp = execute_command(&mut session, &mut server, i, &line);
+                    let resp = execute_command(&mut session, &mut server, i, &line, &vrwatch);
                     if session.debug {
                         let seq = CMD_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
                         eprintln!("[bridge][cmd t={}ms #{} c{}] {:?} -> {}",
@@ -399,13 +413,17 @@ fn main() {
             }
         }
 
+        // ---- SteamVR watcher: forwarder lifecycle (self-throttled) ----
+        vrwatch.tick(session.state == SessionState::Ready);
+
         // ---- push status snapshot to D-Bus thread (every 2 s or on change) ----
         if state_changed || last_status_push.elapsed() >= Duration::from_secs(2) {
             last_status_push = Instant::now();
+            let status = add_vr_forward(session.status_json(), &vrwatch);
             let snap = dbus::StatusSnapshot {
                 state: session.state.as_str().to_string(),
                 awaiting_approval: session.awaiting_approval(),
-                status_json: session.status_json().to_string(),
+                status_json: status.to_string(),
             };
             let _ = status_tx.send(snap); // unbounded; Err only if receiver dropped
         }
@@ -421,6 +439,7 @@ fn main() {
     }
 
     eprintln!("[bridge] shutting down");
+    vrwatch.shutdown();
     session.teardown();
     let _ = std::fs::remove_file(&args.socket_path);
 }

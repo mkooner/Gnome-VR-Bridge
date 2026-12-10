@@ -58,6 +58,14 @@ mkdir -p "$ROOT/extension/bin"
 cp "$ROOT/bridge/target/release/gnome-vr-bridge" "$ROOT/extension/bin/gnome-vr-bridge"
 strip "$ROOT/extension/bin/gnome-vr-bridge"
 
+# -- 1b. build + bundle the forwarder (the daemon auto-runs it while
+#         SteamVR is up — bin/vr-forward next to the daemon) --
+echo "-- building forwarder (incremental) --"
+(cd "$ROOT/forwarder" && cargo build --release)
+echo "-- bundling stripped forwarder into extension/bin --"
+cp "$ROOT/forwarder/target/release/vr-forward" "$ROOT/extension/bin/vr-forward"
+strip "$ROOT/extension/bin/vr-forward"
+
 # -- 2. extension (real copy; must not depend on the repo) --
 mkdir -p "$(dirname "$EXT_DST")"
 rm -rf "$EXT_DST"   # also removes a dev symlink if present

@@ -66,49 +66,28 @@ else
 	warn "vrserver not running (expected outside a VR session)"
 fi
 
-# ---------------------------------------------------------------- WayVR
-echo "-- WayVR --"
-if pgrep -x wayvr > /dev/null 2>&1; then
-	ok "wayvr running"
-	if timeout 5 wayvrctl input-state > /dev/null 2>&1; then
-		ok "wayvrctl input-state responds (runtime reachable)"
+# ---------------------------------------------------------------- VR input forwarder
+echo "-- VR input forwarder (daemon-managed) --"
+if [ "$STATE" = '"ready"' ]; then
+	FWJSON=$(timeout 5 python3 "$ROOT/tests/bridge-send.py" status 2>/dev/null \
+		| python3 -c "import json,sys; print(json.dumps(json.load(sys.stdin).get('vr_forward', {})))" 2>/dev/null)
+	FWSTATE=$(echo "$FWJSON" | python3 -c "import json,sys; print(json.load(sys.stdin).get('state','?'))" 2>/dev/null)
+	FWPID=$(echo "$FWJSON" | python3 -c "import json,sys; print(json.load(sys.stdin).get('pid') or '-')" 2>/dev/null)
+	if pgrep -x vrserver > /dev/null 2>&1; then
+		case "$FWSTATE" in
+			running)  ok "forwarder running (pid $FWPID) — VR input is live" ;;
+			waiting)  warn "SteamVR up but forwarder waiting (bridge session not ready?)" ;;
+			gave_up)  bad "forwarder gave up after repeated failures — journal: grep '\\[forward\\]'" ;;
+			*)        warn "SteamVR up but forwarder state=$FWSTATE" ;;
+		esac
 	else
-		warn "wayvrctl input-state failed (runtime not ready?)"
+		case "$FWSTATE" in
+			gave_up)  warn "forwarder gave_up flag set — clears when SteamVR restarts" ;;
+			*)        ok "forwarder $FWSTATE (normal outside a VR session)" ;;
+		esac
 	fi
 else
-	warn "wayvr not running (expected outside a VR session)"
-fi
-
-CONF=~/.config/wayvr/conf.d/zz-saved-config.json5
-if [ -f "$CONF" ]; then
-	METHOD=$(grep -o '"input_emulation_method"[^,]*' "$CONF" | head -1 | sed 's/.*: *"\(.*\)"/\1/')
-	CAPTURE=$(grep -o '"wvr_input_capture"[^,]*' "$CONF" | head -1 | sed 's/.*: *"\(.*\)"/\1/')
-	info "WayVR input_emulation_method = ${METHOD:-?}"
-	info "WayVR wvr_input_capture      = ${CAPTURE:-?}"
-	case "$METHOD" in
-		Uinput)
-			info "→ VR input goes through the kernel uinput path (proven concurrent with physical input)"
-			;;
-		*Wayland*|*Eis*|*eis*)
-			info "→ VR input goes through EIS — same path as gnome-vr-bridge (two EIS clients; coexistence by design)"
-			;;
-		none|None|"")
-			warn "→ WayVR input emulation DISABLED — VR controllers will not drive the desktop"
-			;;
-		*)
-			info "→ unknown emulation method '$METHOD'"
-			;;
-	esac
-	case "$CAPTURE" in
-		Grab|grab)
-			warn "→ WayVR input-capture is GRABBING physical input (physical kb/mouse won't reach the desktop while captured)"
-			;;
-		*)
-			ok "→ WayVR is not grabbing physical input"
-			;;
-	esac
-else
-	warn "WayVR config not found ($CONF)"
+	warn "bridge not ready — forwarder state not checked"
 fi
 
 # ---------------------------------------------------------------- kernel path

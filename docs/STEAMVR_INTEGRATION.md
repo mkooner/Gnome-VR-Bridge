@@ -83,14 +83,18 @@ scripts/diagnose-pipewire.sh       # capture/plumbing (docs/PIPEWIRE_DIAGNOSTICS
 
 # 1. VR session: your usual flow (PSVR2-DriverKit → SteamVR).
 #    The desktop appears in the headset via SteamVR's own capture.
+#    VR input forwarding now starts AUTOMATICALLY: the daemon watches for
+#    the vrserver process and runs `vr-forward forward` while SteamVR is
+#    up (stops it when SteamVR exits; retries with 5 s spacing while the
+#    runtime boots). Watch it: journalctl --user -f -o cat | grep '\[bridge\]'
+#    Extension menu → "VR input:" shows the forwarder state.
 
-# 2. VR input forwarding (until an auto-start component exists):
-#    a) confirm the controller surface once per driver/session change:
+# 2. Controller mapping verification (once per driver/session change —
+#    the mapping was never validated against a real controller; the Monado
+#    driver exposes the Sense in Oculus-Touch compatibility mode, so the
+#    live axis layout may differ from the docs). probe is read-only and can
+#    run alongside the auto-started forwarder:
 forwarder/target/release/vr-forward probe 45   # timestamped bit/axis log
-#    b) then forward live (right-stick=pointer, R2/L2=held button: tap=click,
-#       double-tap=double-click, hold+stick=drag, R1/L1(grip)=right-click,
-#       left-stick=scroll):
-forwarder/target/release/vr-forward forward    # Ctrl-C to stop
 #    (no VR session handy? `vr-forward sim` exercises the same mapping →
 #     bridge → EIS path with synthetic states.)
 ```

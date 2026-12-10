@@ -127,6 +127,8 @@ const BridgeIndicator = GObject.registerClass({
         this._statusItem = new PopupMenu.PopupMenuItem(_('VR Bridge: …'));
         this._detailItem = new PopupMenu.PopupMenuItem('');
         this._detailItem.label.add_style_class_name('gvrb-dim');
+        this._vrInputItem = new PopupMenu.PopupMenuItem(_('VR input: …'));
+        this._vrInputItem.label.add_style_class_name('gvrb-dim');
         this._devicesItem = new PopupMenu.PopupMenuItem('');
         this._devicesItem.label.add_style_class_name('gvrb-dim');
         this._statsItem = new PopupMenu.PopupMenuItem('');
@@ -136,6 +138,7 @@ const BridgeIndicator = GObject.registerClass({
 
         this.menu.addMenuItem(this._statusItem);
         this.menu.addMenuItem(this._detailItem);
+        this.menu.addMenuItem(this._vrInputItem);
         this.menu.addMenuItem(this._devicesItem);
         this.menu.addMenuItem(this._statsItem);
         this.menu.addMenuItem(this._hintItem);
@@ -411,10 +414,23 @@ const BridgeIndicator = GObject.registerClass({
         this._devicesItem.label.set_text(
             `${_('Devices')}: ${ready.length > 0 ? ready.join(', ') : '—'}`);
 
+        // VR input forwarder state (daemon auto-runs it while SteamVR lives)
+        const vr = d.vr_forward ?? {};
+        const vrStates = {
+            running: _('running'),
+            waiting: _('waiting for bridge session'),
+            stopped: _('idle — starts with SteamVR'),
+            gave_up: _('failing — check journal'),
+            exited: _('exited — retrying'),
+        };
+        const pid = (vr.state === 'running' && vr.pid) ? ` (pid ${vr.pid})` : '';
+        this._vrInputItem.label.set_text(`VR input: ${vrStates[vr.state] ?? '—'}${pid}`);
+
         this._statsItem.label.set_text(
             `${stats.commands_total ?? 0} cmds · ${stats.errors ?? 0} err · ${stats.reconnects ?? 0} recon`);
 
         this._detailItem.visible = true;
+        this._vrInputItem.visible = true;
         this._devicesItem.visible = true;
         this._statsItem.visible = true;
         this._hintItem.visible = false;
@@ -430,6 +446,7 @@ const BridgeIndicator = GObject.registerClass({
         this._setStatus(`${_('VR Bridge')}: ${_('daemon not running')}`, 'gvrb-off');
         this._icon.opacity = 90;
         this._detailItem.visible = false;
+        this._vrInputItem.visible = false;
         this._devicesItem.visible = false;
         this._statsItem.visible = false;
         this._hintItem.visible = true;

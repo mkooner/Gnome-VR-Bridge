@@ -55,6 +55,7 @@ check() { # check <description> <command-string>
 }
 check "extension installed"       "test -f $EXTDIR/extension.js"
 check "bundled daemon present"    "test -x $EXTDIR/bin/gnome-vr-bridge"
+check "bundled forwarder present" "test -x $EXTDIR/bin/vr-forward"
 check "icon present"              "test -f $EXTDIR/icons/bridge-symbolic.svg"
 check "registered for next login" "gsettings get org.gnome.shell enabled-extensions | grep -q $UUID"
 check "daemon D-Bus service up"   "busctl --user status io.github.gnomevrbridge"
