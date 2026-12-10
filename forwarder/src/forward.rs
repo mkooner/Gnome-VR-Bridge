@@ -3,7 +3,10 @@
 //! The mapping is derived from the driver's own input profiles and legacy
 //! binding (docs/PSVR2_INPUT_SURFACE.md):
 //!   * right stick   → `axis[0]`   → relative pointer motion (velocity)
-//!   * right trigger → `axis[1]`   → left click (analog threshold + hysteresis)
+//!   * right trigger → `axis[1]`   → left click (analog threshold + hysteresis);
+//!                                    quick double-tap (release only into the
+//!                                    `double_dip` band, repull within
+//!                                    `double_window`) sends a 2nd click => double-click
 //!   * left stick    → `axis[0]`   → wheel scroll (rate-limited)
 //!   * face buttons  → A(bit 7) / AppMenu(bit 1) → keys (config-driven,
 //!     UNBOUND by default — see Config::key_map)
@@ -50,6 +53,14 @@ pub struct Config {
     pub click_off: f32,          // pull below this re-arms (hysteresis)
     pub click_button: &'static str,
 
+    // --- double-click: trigger double-tap ---
+    pub double_tap: bool,        // a bounce + repull fires a 2nd click (=> double-click)
+    pub double_dip: f32,         // pull must drop below this between taps
+                                 // (keep between click_off and click_on)
+    pub double_window: Duration, // two taps this close count as a double-click
+    pub click_min_gap: Duration, // minimum spacing between two clicks (bridge
+                                 // swallows bursts < ~20 ms; 30 ms is safe)
+
     // --- scroll: left stick -> wheel ---
     pub scroll_deadzone: f32,
     pub scroll_interval: Duration, // min time between scroll steps
@@ -72,6 +83,10 @@ impl Default for Config {
             click_on: 0.55,
             click_off: 0.35,
             click_button: "left",
+            double_tap: true,
+            double_dip: 0.45,
+            double_window: Duration::from_millis(400),
+            click_min_gap: Duration::from_millis(30),
             scroll_deadzone: 0.2,
             scroll_interval: Duration::from_millis(90),
             scroll_steps: 1,
@@ -89,6 +104,8 @@ impl Default for Config {
 pub struct Forwarder {
     cfg: Config,
     trigger_clicked: bool,
+    trigger_dipped: bool,
+    last_click: Option<Instant>,
     last_scroll: Option<Instant>,
     key_held: Vec<bool>,
 }
@@ -99,6 +116,8 @@ impl Forwarder {
         Forwarder {
             cfg,
             trigger_clicked: false,
+            trigger_dipped: false,
+            last_click: None,
             last_scroll: None,
             key_held: vec![false; n],
         }
@@ -122,15 +141,40 @@ impl Forwarder {
             }
         }
 
-        // click: right trigger -> click (edge + hysteresis)
+        // click: right trigger -> click (edge + hysteresis + double-tap)
         if let Some(rs) = right {
             let ai = self.cfg.click_axis.min(rs.axis.len() - 1);
             let pull = if self.cfg.click_use_y { rs.axis[ai].y } else { rs.axis[ai].x };
-            if pull > self.cfg.click_on && !self.trigger_clicked {
-                cmds.push(format!("click {}", self.cfg.click_button));
-                self.trigger_clicked = true;
+            if pull > self.cfg.click_on {
+                if !self.trigger_clicked {
+                    // fresh pull: fire one click
+                    cmds.push(format!("click {}", self.cfg.click_button));
+                    self.trigger_clicked = true;
+                    self.trigger_dipped = false;
+                    self.last_click = Some(now);
+                } else if self.cfg.double_tap && self.trigger_dipped {
+                    // second (or later) tap of a double/multi-tap: fires only
+                    // within double_window of the previous click, and never
+                    // closer than click_min_gap (bridge swallows <~20 ms bursts)
+                    if let Some(t) = self.last_click {
+                        let since = now.duration_since(t);
+                        if since <= self.cfg.double_window && since >= self.cfg.click_min_gap {
+                            cmds.push(format!("click {}", self.cfg.click_button));
+                            self.last_click = Some(now);
+                            // keep trigger_dipped: further quick taps continue
+                        }
+                        // outside the window: hold this click until the trigger
+                        // is fully released below click_off
+                    }
+                }
             } else if pull < self.cfg.click_off {
+                // full release: re-arm
                 self.trigger_clicked = false;
+                self.trigger_dipped = false;
+            } else if self.trigger_clicked && pull < self.cfg.double_dip {
+                // partial release into the double-tap band: a repull within
+                // double_window fires the 2nd click without a full release
+                self.trigger_dipped = true;
             }
         }
 
@@ -307,7 +351,7 @@ pub fn run_forward() {
     }
 
     println!("[forward] bridge ready; controllers left={left:?} right={right:?}");
-    println!("[forward] mapping: right-stick=pointer  R2=click  left-stick=scroll  (Ctrl-C to stop)");
+    println!("[forward] mapping: right-stick=pointer  R2=click (double-tap=double-click)  left-stick=scroll  (Ctrl-C to stop)");
 
     let mut fwd = Forwarder::new(Config::default());
     let mut last = Instant::now();
@@ -406,6 +450,8 @@ pub fn run_sim() {
     // frame so the scroll rate-limit (90 ms) does not mask the scroll step.
     let mut rs_pull = idle();
     rs_pull.axis[1].x = 0.8; // R2 pulled past click_on (0.55)
+    let mut rs_dip = idle();
+    rs_dip.axis[1].x = 0.42; // partial release: below double_dip (0.45), above click_off
     let mut rs_released = idle();
     rs_released.axis[1].x = 0.1; // below click_off (0.35) -> re-arms
     let mut rs_right = idle();
@@ -419,7 +465,9 @@ pub fn run_sim() {
         ("stick centered -> stop", idle(), idle()),
         ("R2 pulled -> click", idle(), rs_pull),
         ("R2 held -> no repeat", idle(), rs_pull),
-        ("R2 released -> re-arm", idle(), rs_released),
+        ("R2 partial release -> double-tap armed", idle(), rs_dip),
+        ("R2 repulled -> 2nd click (double-click)", idle(), rs_pull),
+        ("R2 full release -> re-arm", idle(), rs_released),
         ("R2 pulled again -> click", idle(), rs_pull),
         ("left-stick -> scroll", ls_down, idle()),
     ];
@@ -508,6 +556,94 @@ mod tests {
         mid.axis[1].x = 0.45; // between off and on: neither fires nor re-arms
         let c5 = f.step(None, Some(&mid), t + 4 * dt, dt);
         assert!(c5.is_empty(), "mid-band pull must not fire");
+    }
+
+    #[test]
+    fn double_tap_partial_release_fires_second_click() {
+        let mut f = Forwarder::new(Config::default());
+        let t0 = Instant::now();
+        let dt = Duration::from_millis(50);
+        let mut pulled = idle();
+        pulled.axis[1].x = 0.8;
+        let mut dip = idle();
+        dip.axis[1].x = 0.42; // below double_dip (0.45), above click_off (0.35)
+
+        let c1 = f.step(None, Some(&pulled), t0, dt);
+        assert_eq!(c1, vec!["click left".to_string()], "first pull clicks");
+        let c2 = f.step(None, Some(&dip), t0 + dt, dt);
+        assert!(c2.is_empty(), "the dip itself must not fire");
+        let c3 = f.step(None, Some(&pulled), t0 + 2 * dt, dt);
+        assert_eq!(c3, vec!["click left".to_string()],
+                     "repull within the window = 2nd click (double-click)");
+        // a further quick tap continues the burst (triple-click support)
+        let c4 = f.step(None, Some(&dip), t0 + 3 * dt, dt);
+        assert!(c4.is_empty());
+        let c5 = f.step(None, Some(&pulled), t0 + 4 * dt, dt);
+        assert_eq!(c5, vec!["click left".to_string()], "3rd quick tap also clicks");
+    }
+
+    #[test]
+    fn double_tap_outside_window_ignored_until_full_release() {
+        let mut f = Forwarder::new(Config::default());
+        let t0 = Instant::now();
+        let mut pulled = idle();
+        pulled.axis[1].x = 0.8;
+        let mut dip = idle();
+        dip.axis[1].x = 0.42;
+
+        f.step(None, Some(&pulled), t0, Duration::from_millis(50));
+        f.step(None, Some(&dip), t0 + Duration::from_millis(50), Duration::from_millis(50));
+        // repull 600 ms after the first click: outside the 400 ms window
+        let c = f.step(None, Some(&pulled), t0 + Duration::from_millis(600),
+                       Duration::from_millis(50));
+        assert!(c.is_empty(), "repull outside the double-tap window must not fire");
+        // full release re-arms; a fresh pull then clicks again
+        let mut rel = idle();
+        rel.axis[1].x = 0.1;
+        f.step(None, Some(&rel), t0 + Duration::from_millis(650), Duration::from_millis(50));
+        let c2 = f.step(None, Some(&pulled), t0 + Duration::from_millis(700),
+                        Duration::from_millis(50));
+        assert_eq!(c2, vec!["click left".to_string()],
+                     "after full release, a fresh pull clicks");
+    }
+
+    #[test]
+    fn double_tap_requires_dip_below_band() {
+        let mut f = Forwarder::new(Config::default());
+        let t0 = Instant::now();
+        let dt = Duration::from_millis(50);
+        let mut pulled = idle();
+        pulled.axis[1].x = 0.8;
+        let mut hold = idle();
+        hold.axis[1].x = 0.50; // above double_dip (0.45): not a dip
+
+        f.step(None, Some(&pulled), t0, dt);
+        let c = f.step(None, Some(&hold), t0 + dt, dt);
+        assert!(c.is_empty());
+        let c2 = f.step(None, Some(&pulled), t0 + 2 * dt, dt);
+        assert!(c2.is_empty(), "repull without dipping below double_dip must not fire");
+    }
+
+    #[test]
+    fn double_tap_min_gap_defers_too_fast_retap() {
+        let mut f = Forwarder::new(Config::default());
+        let t0 = Instant::now();
+        let mut pulled = idle();
+        pulled.axis[1].x = 0.8;
+        let mut dip = idle();
+        dip.axis[1].x = 0.42;
+
+        f.step(None, Some(&pulled), t0, Duration::from_millis(10));
+        f.step(None, Some(&dip), t0 + Duration::from_millis(10), Duration::from_millis(10));
+        // repull 20 ms after the click: below click_min_gap (30 ms) -> deferred
+        let c = f.step(None, Some(&pulled), t0 + Duration::from_millis(20),
+                       Duration::from_millis(10));
+        assert!(c.is_empty(), "retrap inside the min gap must be deferred");
+        // still pulled at +40 ms: gap satisfied -> the deferred click fires
+        let c2 = f.step(None, Some(&pulled), t0 + Duration::from_millis(40),
+                        Duration::from_millis(10));
+        assert_eq!(c2, vec!["click left".to_string()],
+                     "deferred click fires once the gap elapses");
     }
 
     #[test]

@@ -61,7 +61,7 @@ no mode switching, same focus) — proven 13/13 concurrent + 60/60 soak
 |---|---|---|
 | Physical mouse | direct to Mutter | ✅ always works |
 | Physical keyboard | direct to Mutter | ✅ always works |
-| VR controller pointer/click | Sense controllers → SteamVR → **vr-forward** → bridge socket → EIS | 🔧 forward mode implemented (unit 8/8 + `sim` pipeline-verified); input surface mapped (docs/PSVR2_INPUT_SURFACE.md); live session validation pending (§5) |
+| VR controller pointer/click | Sense controllers → SteamVR → **vr-forward** → bridge socket → EIS | 🔧 forward mode implemented (unit 12/12 + `sim` pipeline-verified incl. trigger double-tap → double-click); input surface mapped (docs/PSVR2_INPUT_SURFACE.md); live session validation pending (§5) |
 | VR keyboard text | same path, bridge socket `type`/`key`/`combo` | 🔧 `vr-forward` (the VR-side client) sends key events via its `key_map` (face buttons; unbound by default); full text input awaits the VR-keyboard UI phase (§6) |
 | Any local app | bridge socket directly (`tests/bridge-send.py`) | ✅ proven end-to-end |
 
@@ -87,7 +87,8 @@ scripts/diagnose-pipewire.sh       # capture/plumbing (docs/PIPEWIRE_DIAGNOSTICS
 # 2. VR input forwarding (until an auto-start component exists):
 #    a) confirm the controller surface once per driver/session change:
 forwarder/target/release/vr-forward probe 45   # timestamped bit/axis log
-#    b) then forward live (right-stick=pointer, R2=click, left-stick=scroll):
+#    b) then forward live (right-stick=pointer, R2=click with double-tap =>
+#       double-click, left-stick=scroll):
 forwarder/target/release/vr-forward forward    # Ctrl-C to stop
 #    (no VR session handy? `vr-forward sim` exercises the same mapping →
 #     bridge → EIS path with synthetic states.)
@@ -133,14 +134,15 @@ text editor). The repeatable injection-side matrix is
 | 1 | Put on HMD, start SteamVR (usual flow) | GNOME desktop visible in headset (SteamVR capture) |
 | 2 | Start `vr-forward forward`; move right VR stick | on-screen cursor moves |
 | 3 | Press VR trigger (and/or Cross) | left-click delivered to focused window |
-| 4 | Click another app's window with the VR pointer | that window activates; subsequent VR keys reach it |
-| 5 | Type on the VR keyboard mapping / physical keyboard **while VR session active** | keys arrive; physical path unaffected |
-| 6 | Move physical mouse while VR session active | cursor moves (nothing grabs it) |
-| 7 | `tests/bridge-send.py type "vr bridge hello"` | text appears in focused window (socket path, concurrent source) |
-| 8 | `tests/bridge-send.py click right` | right-click arrives |
-| 9 | Extension menu | indicator shows Connected; stats increment as VR input flows |
-| 10 | Kill the bridge daemon mid-session, restart from the **same binary path** | no consent re-ask; injection works again (different path DOES re-ask) |
-| 11 | Record results in docs/TESTING.md | this checklist becomes the permanent Test-10 record |
+| 4 | Quick trigger **double-tap** (release only partway is fine) | double-click delivered (e.g. word-select in an editor; window maximizes from title bar) |
+| 5 | Click another app's window with the VR pointer | that window activates; subsequent VR keys reach it |
+| 6 | Type on the VR keyboard mapping / physical keyboard **while VR session active** | keys arrive; physical path unaffected |
+| 7 | Move physical mouse while VR session active | cursor moves (nothing grabs it) |
+| 8 | `tests/bridge-send.py type "vr bridge hello"` | text appears in focused window (socket path, concurrent source) |
+| 9 | `tests/bridge-send.py click right` | right-click arrives |
+| 10 | Extension menu | indicator shows Connected; stats increment as VR input flows |
+| 11 | Kill the bridge daemon mid-session, restart from the **same binary path** | no consent re-ask; injection works again (different path DOES re-ask) |
+| 12 | Record results in docs/TESTING.md | this checklist becomes the permanent Test-10 record |
 
 Known limitations to keep in mind during the test (docs/TESTING.md §1.2):
 clicks from two sources <~20 ms apart can be swallowed at the window

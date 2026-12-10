@@ -105,13 +105,14 @@ Options become required for the keyboard mapping, switch to the action view.
 
 ## 6. Forwarder mapping (implemented in `forwarder/src/forward.rs`)
 
-The mapping is implemented and unit-tested (8/8) + sim-verified (`vr-forward
+The mapping is implemented and unit-tested (12/12) + sim-verified (`vr-forward
 sim` drives the real bridge with synthetic states). Current defaults:
 
 | Control | Forwarded as | Bridge command | Config knob |
 |---|---|---|---|
 | Right stick | relative pointer motion (velocity, deadzone + accel curve) | `rel dx dy` | `pointer_*` |
 | R2 (analog pull) | left click (threshold + hysteresis: one click per pull) | `click left` | `click_*` |
+| R2 quick double-tap | second click within `double_window` (400 ms) → apps see a double-click; releasing only into the `double_dip` band (0.35–0.45) is enough between taps | `click left` ×2 | `double_*`, `click_min_gap` |
 | Left stick (Y) | wheel scroll (rate-limited while deflected) | `scroll ±N` | `scroll_*` |
 | Face buttons | keys — **unbound by default** (edge-triggered down/up) | `key <name> down/up` | `key_map` |
 | Create / Options | **not available via legacy view** — would need the action view (§5) | — | — |
@@ -122,6 +123,13 @@ Design notes:
   so deflection → cursor speed is the natural feel.
 - **Trigger hysteresis**: fires once past `click_on` (0.55), re-arms only
   below `click_off` (0.35) — a held trigger does not machine-gun clicks.
+- **Double-tap → double-click**: after a click, a partial release into the
+  `double_dip` band (0.35–0.45) re-arms a *second* tap; repulling within
+  `double_window` (400 ms, matches GNOME's default double-click time) sends
+  the second click, spaced ≥ `click_min_gap` (30 ms) so the events never fall
+  in the <20 ms swallow window. Outside the window a full release (below
+  `click_off`) is required again; further quick taps continue the burst
+  (triple-click works too).
 - **Face buttons unbound by default**: binding arbitrary keystrokes without
   user direction is avoided; `key_map` is a one-line-per-binding table.
 
