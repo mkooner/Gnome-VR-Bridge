@@ -1,54 +1,55 @@
-# SteamVR / WayVR Integration — GNOME VR Bridge
+# SteamVR Integration — GNOME VR Bridge
 
 How the full stack works on the reference system, how to run it, and the
 manual test checklist for a real VR session.
 
+**Scope: SteamVR only.** VR controller → desktop input is this project's own
+responsibility (`forwarder/vr-forward`); third-party overlays (WayVR etc.)
+are explicitly **out of scope** and nothing here depends on them.
+
 **Tested vs. untested honesty:** everything marked ✅ has been verified on
-this machine (see docs/TESTING.md). The live VR-session checklist (§5) is
-**pending a real headset session** — it is written so you (or anyone) can
-execute and record it.
+this machine (see docs/TESTING.md and §7). The live VR-session checklist
+(§5) is **pending** — `vr-forward`'s forward mode is not implemented yet
+(only the input-surface probe exists). It is written so you (or anyone) can
+execute and record it once the forwarder lands.
 
 ## 1. Architecture
 
 ```
-┌────────────────────────── VR side ──────────────────────────┐
-│  SteamVR runtime (vrserver)  ←→  PSVR2 HMD + controllers   │
-│        │                                                     │
-│        ▼                                                     │
-│  WayVR — shows the GNOME desktop inside the headset          │
-│   • desktop video: PipeWire ScreenCast portal ✅ available   │
-│   • VR controller input: emulated as a KERNEL device         │
-│     (input_emulation_method = "Uinput" — your config)  ✅    │
-│   • wvr_input_capture = None (physical input NOT grabbed) ✅ │
-└──────────────────────────────────────────────────────────────┘
-            │ uinput (kernel evdev path)      │ portal consent
-            ▼                                 ▼
-┌────────────────────────── GNOME side ───────────────────────┐
-│  Mutter 51.2 default seat                                   │
-│   • physical keyboard/mouse  ✅ direct                      │
-│   • WayVR-emulated devices    ✅ kernel path (proven 9/9)   │
-│   • gnome-vr-bridge virtual devices (EIS/libei)             │
-│     ✅ proven: 13/13 concurrent tests, incl. BOTH paths     │
-│     at the same time (Phase 2/3)                            │
-│                                                              │
-│  gnome-vr-bridge daemon                                      │
-│   • unix socket: abs/rel/click/scroll/key/type/combo ✅      │
-│   • D-Bus: status/reconnect/debug ✅ (10/10 tests)           │
-│   • supervised reconnect, consent caching ✅                  │
-│   • GNOME Shell extension: indicator + menu (code complete;  │
-│     first live load needs a shell restart)                    │
-└──────────────────────────────────────────────────────────────┘
+┌────────────────────────── VR side ─────────────────────────────┐
+│  SteamVR runtime (vrserver)  ←→  PSVR2 HMD + Sense controllers │
+│        │                    (via PSVR2-DriverKit /             │
+│        │                     monado_psvr2 external driver)     │
+│        │  desktop view: SteamVR's own capture                  │
+│        │  (PipeWire ScreenCast portal — verified working)      │
+│        ▼                                                        │
+│  vr-forward (this project, forwarder/)                          │
+│   • attaches to the running SteamVR session                     │
+│   • reads controller state (see docs/PSVR2_INPUT_SURFACE.md)    │
+│   • maps controls → pointer/click/key/scroll                    │
+│   • sends bridge socket commands                                │
+└─────────────────────────────────────────────────────────────────┘
+            │ unix socket ($XDG_RUNTIME_DIR/gnome-vr-bridge/input.sock)
+            ▼
+┌────────────────────────── GNOME side ───────────────────────────┐
+│  gnome-vr-bridge daemon                                          │
+│   • unix socket: abs/rel/click/scroll/key/type/combo ✅          │
+│   • EIS virtual devices (portal RemoteDesktop → libei) ✅        │
+│   • D-Bus: status/reconnect/debug ✅ (10/10 tests)               │
+│   • supervised reconnect, consent caching ✅                      │
+│   • GNOME Shell extension: indicator + menu ✅                    │
+│                                                                   │
+│  Mutter 51.2 default seat                                         │
+│   • physical keyboard/mouse        ✅ direct, never grabbed       │
+│   • bridge virtual devices (EIS)   ✅ delivered to native AND     │
+│     XWayland clients, focus/activation included (§7)              │
+└───────────────────────────────────────────────────────────────────┘
 ```
 
-Two independent injection paths reach the same Mutter seat:
-
-| Path | Used by | Proven |
-|---|---|---|
-| **kernel uinput** (`/dev/uinput` evdev) | WayVR emulation (your config), test harness | ✅ Phase 2 (9/9), concurrent with EIS (13/13) |
-| **EIS virtual devices** (portal RemoteDesktop → libei) | gnome-vr-bridge | ✅ Phase 2/3 (13/13), D-Bus 10/10 |
-
-Simultaneous use of both paths is not just tolerated — it is the tested
-design goal (no grabbing, no mode switching, same focus).
+One injection path carries all VR input: **EIS virtual devices**. Simultaneous
+use with the physical keyboard/mouse is the tested design goal (no grabbing,
+no mode switching, same focus) — proven 13/13 concurrent + 60/60 soak
+(docs/TESTING.md).
 
 ## 2. What each input source does
 
@@ -56,12 +57,14 @@ design goal (no grabbing, no mode switching, same focus).
 |---|---|---|
 | Physical mouse | direct to Mutter | ✅ always works |
 | Physical keyboard | direct to Mutter | ✅ always works |
-| VR controller "mouse" | WayVR → uinput kernel device | ✅ path proven; live VR session pending (§5) |
-| VR virtual keyboard | (a) WayVR key bindings → uinput, or (b) **bridge socket `type`/`key` commands** from any VR-side app | (a) user config; (b) ✅ protocol tested, needs a VR-side client in a live session |
+| VR controller pointer/click | Sense controllers → SteamVR → **vr-forward** → bridge socket → EIS | 🔨 forward mode in development; input surface mapped (docs/PSVR2_INPUT_SURFACE.md); live session pending (§5) |
+| VR keyboard text | same path, bridge socket `type`/`key`/`combo` | 🔨 same; protocol ✅ tested, VR-side client pending |
+| Any local app | bridge socket directly (`tests/bridge-send.py`) | ✅ proven end-to-end |
 
 The bridge socket is the programmable path: any app that can write a line to
 `$XDG_RUNTIME_DIR/gnome-vr-bridge/input.sock` can type text, send combos,
-move/click the pointer. See docs/VR_INPUT_PROTOCOL.md.
+move/click the pointer. See docs/VR_INPUT_PROTOCOL.md. `vr-forward` is its
+first production client.
 
 ## 3. Running the stack
 
@@ -71,11 +74,15 @@ No manual step, no systemd.
 
 ```bash
 # 0. health checks (daemon should show State="ready")
-scripts/check-vr-stack.sh          # bridge + WayVR config + portals
+scripts/check-vr-stack.sh
 scripts/diagnose-pipewire.sh       # capture/plumbing (docs/PIPEWIRE_DIAGNOSTICS.md)
 
-# 1. VR session (your usual flow)
-#    SteamVR → WayVR → desktop appears in headset
+# 1. VR session: your usual flow (PSVR2-DriverKit → SteamVR).
+#    The desktop appears in the headset via SteamVR's own capture.
+
+# 2. VR input forwarding (until an auto-start component exists):
+#    with the SteamVR session running,
+forwarder/target/release/vr-forward forward    # ← not implemented yet
 ```
 
 Dev/manual alternative: `scripts/start-bridge.sh` runs the daemon yourself
@@ -89,43 +96,43 @@ start it again).
 
 ## 4. Configuration guidance
 
-**WayVR `input_emulation_method`** (Settings → Miscellaneous, or
-`~/.config/wayvr/conf.d/zz-saved-config.json5`):
+**VR input path**: `vr-forward` is the only VR controller → desktop path in
+this project. Do not route VR input through third-party overlays; they are
+out of scope and untested with the bridge. (The PSVR2-DriverKit
+"Start WayVR with SteamVR" setting should stay **Off** for this stack.)
 
-| Value | Path into GNOME | With gnome-vr-bridge |
-|---|---|---|
-| `Uinput` (your current setting) | kernel evdev | ✅ **proven combination** (13/13 concurrent tests used exactly this pairing) |
-| `Wayland virtual` | EIS (second libei client) | ⚠️ untested pairing: bridge + WayVR would be two EIS clients on one seat. The EIS protocol supports multiple clients, and Mutter handles them, but **this project has not tested it** — if you try it, run §5 checklist and record results |
-| `none` | nothing | VR controllers drive nothing |
-
-**WayVR `wvr_input_capture`**: keep `None` for the simultaneous-input goal.
-`Grab` (or Super+Z in-session) captures physical keyboard/mouse into WayVR —
-physical input then stops reaching the desktop while captured. That is
-WayVR's design, unrelated to (and not caused by) the bridge.
+**Controller presentation** (PSVR2-DriverKit settings): the driver's
+`OVRN_LEGACY_CONTROLLER` ("Legacy games' controllers") decides what legacy
+OpenVR apps see via `GetControllerState`. Default `touch` is what the
+forwarder's probe targets; see docs/PSVR2_INPUT_SURFACE.md §5 for what each
+mode exposes and its limits (Create/Options are never in the legacy view).
 
 **Never enable Mutter's InputCapture** for this stack: it intercepts all
 seat input by design (docs/RESEARCH.md §InputCapture). The bridge does not
 use it; nothing in this project should.
 
-## 5. Manual VR-session test checklist (Test 10)
+## 5. Manual VR-session test checklist (Test 10) — PENDING
 
-Prerequisites: `scripts/check-vr-stack.sh` → 0 FAIL; bridge State=`"ready"`.
+Prerequisites: `scripts/check-vr-stack.sh` → 0 FAIL; bridge State=`"ready"`;
+`vr-forward forward` running with the SteamVR session up.
 
-Setup: launch `tests/run-simultaneous-test.sh`'s target window manually
-(`python3 tests/test-target.py`), or any text editor.
+Setup: open the apps to test (Steam, Firefox, GNOME Files, a terminal, a
+text editor). The repeatable injection-side matrix is
+`tests/run-app-matrix-test.sh` (no VR hardware needed for its phases).
 
 | # | Step | Expected |
 |---|---|---|
-| 1 | Put on HMD, start SteamVR + WayVR | GNOME desktop visible in headset |
-| 2 | Move VR controller | on-screen cursor moves (WayVR uinput path) |
-| 3 | Click VR trigger | click delivered to focused window |
-| 4 | Type on physical keyboard **while VR session active** | keys arrive (physical path unaffected) |
-| 5 | Move physical mouse while VR session active | cursor moves (no grab: wvr_input_capture=None) |
-| 6 | `python3 tests/bridge-send.py type "vr bridge hello"` | text appears in focused window (EIS path, third concurrent source) |
-| 7 | `tests/bridge-send.py click right` | right-click arrives |
-| 8 | Extension menu (after shell restart) | indicator shows Connected; stats increment as you inject |
-| 9 | Kill the bridge daemon mid-session (`scripts/stop-bridge.sh`), restart it from the **same binary path** | no consent re-ask (verified: same-path restarts and in-process reconnects are cached); injection works again. Note: starting from a *different* binary path DOES re-ask |
-| 10 | Record results in docs/TESTING.md | this checklist becomes the permanent Test-10 record |
+| 1 | Put on HMD, start SteamVR (usual flow) | GNOME desktop visible in headset (SteamVR capture) |
+| 2 | Start `vr-forward forward`; move right VR stick | on-screen cursor moves |
+| 3 | Press VR trigger (and/or Cross) | left-click delivered to focused window |
+| 4 | Click another app's window with the VR pointer | that window activates; subsequent VR keys reach it |
+| 5 | Type on the VR keyboard mapping / physical keyboard **while VR session active** | keys arrive; physical path unaffected |
+| 6 | Move physical mouse while VR session active | cursor moves (nothing grabs it) |
+| 7 | `tests/bridge-send.py type "vr bridge hello"` | text appears in focused window (socket path, concurrent source) |
+| 8 | `tests/bridge-send.py click right` | right-click arrives |
+| 9 | Extension menu | indicator shows Connected; stats increment as VR input flows |
+| 10 | Kill the bridge daemon mid-session, restart from the **same binary path** | no consent re-ask; injection works again (different path DOES re-ask) |
+| 11 | Record results in docs/TESTING.md | this checklist becomes the permanent Test-10 record |
 
 Known limitations to keep in mind during the test (docs/TESTING.md §1.2):
 clicks from two sources <~20 ms apart can be swallowed at the window
@@ -133,12 +140,45 @@ gesture level; type slowly. `hold`/`type` block the daemon loop briefly.
 Mutter's EIS seat has no TEXT capability — the bridge maps ASCII keycodes
 with synthesized Shift (non-ASCII unmapped).
 
-## 6. WayVR hooks (future work, not implemented)
+## 6. Future work (not implemented)
 
-`wayvrctl` exposes programmatic VR-side control (verified present on this
-system): `input-state` (HMD/controller poses, JSON), `batch` (line-command
-mode), `haptics`, `process-launch`, `window-list`. A future adapter could
-build a VR-native mouse/keyboard on top of `wayvrctl input-state` + the
-bridge socket (controller pose → `abs`/`rel`, trigger → `click`). **Not
-implemented, not tested** — listed so nobody mistakes this doc for a claim
-that it exists.
+- **vr-forward forward mode** — the mapping from the probe run → bridge
+  commands (the immediate next step; see docs/PSVR2_INPUT_SURFACE.md §6).
+- **SteamVR auto-start component** so the forwarder launches with the
+  session instead of manually.
+- **VR keyboard UI** — a proper in-headset keyboard (the face buttons/stick
+  mapping is a stopgap for text input).
+- **Action-API extension** — Create/Options/PS are invisible to
+  `GetControllerState` in every legacy mode; an IVRInput-based reader with a
+  bundled action manifest would expose them (fallback plan in
+  docs/PSVR2_INPUT_SURFACE.md §5.3).
+
+## 7. EIS delivery verification (2026-12-09)
+
+The injection side was verified across application types at the effect level
+(apps' own event logs / clipboard / widget state — not injection-success
+assumptions). Repeatable procedure: `tests/run-app-matrix-test.sh`
+(phases 1–3); focus-transfer is the manual procedure below.
+
+| Verified | Target | Method |
+|---|---|---|
+| Enter/motion/click/keys/modifiers/text | test-target (GTK4, native Wayland) | app's own event log + ENTRY_TEXT dump |
+| Absolute + relative coordinate accuracy | test-target | ENTER/LEAVE boundary mapping; abs lands exactly at sent coords |
+| Click-activate + type + copy-back | gedit (GTK3, native Wayland) | clipboard round-trip |
+| Full XWayland chain | gedit `GDK_BACKEND=x11` | window proven via `_NET_CLIENT_LIST`; clipboard round-trip |
+| Shortcut routing + typing | Firefox (native Wayland) | `ctrl+l` → type → clipboard round-trip |
+| Scroll delivery, both directions | gedit + 200-line doc | AT-SPI scrollbar value 0 → max → back |
+| Concurrent physical + virtual input | uinput-sim + bridge | 13/13 checks, 60/60 soak (docs/TESTING.md) |
+
+**Focus/activation (manual procedure):** open two windows, click the
+*unfocused* one with `bridge-send.py abs <point> && click`, then type —
+all keys must arrive in the clicked window and none in the previously
+focused one. Verified 2026-12-09 with two overlapping test-target windows:
+clicked window activated, keyboard focus transferred, previous window
+received zero events; no forced activation.
+
+Caveats learned: AT-SPI window *positions* report 0,0 on this GNOME (sizes
+are fine) — use behavioral probing for geometry; windows briefly sit at a
+transient position before GNOME settles them — wait ~2 s after launch
+before injecting; gedit restores a near-fullscreen window (it covers other
+windows — plan click points accordingly).

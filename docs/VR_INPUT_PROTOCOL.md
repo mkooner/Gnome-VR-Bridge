@@ -1,8 +1,8 @@
 # GNOME VR Bridge — VR Input Interface Protocol (v1)
 
-The bridge daemon exposes a **unix socket** for VR applications (SteamVR
-overlays, WayVR integrations, OpenVR drivers, test tools) to inject input
-into the GNOME desktop.
+The bridge daemon exposes a **unix socket** for VR applications (the
+project's `forwarder/vr-forward` SteamVR client, other OpenVR apps, test
+tools) to inject input into the GNOME desktop.
 
 ## Connection
 

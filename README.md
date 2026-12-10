@@ -7,9 +7,13 @@ switching, no compositor patches, nothing system-wide.
 
 **Status:** Phases 1–7 code-complete. Simultaneous input **proven** on
 Mutter 51.2 (13/13 automated checks against the production daemon, 10/10
-D-Bus checks, 30-min soak). A live VR-session test checklist is provided in
-[docs/STEAMVR_INTEGRATION.md](docs/STEAMVR_INTEGRATION.md) §5 — it is the
-one remaining manual verification.
+D-Bus checks, 30-min soak). EIS delivery across application types
+**proven** (15/15: native Wayland, XWayland, scroll —
+`tests/run-app-matrix-test.sh`). The VR-controller forwarder
+(`forwarder/vr-forward`) is in development: input surface mapped
+([docs/PSVR2_INPUT_SURFACE.md](docs/PSVR2_INPUT_SURFACE.md)), probe phase
+done, forward mode next. The live VR-session checklist is in
+[docs/STEAMVR_INTEGRATION.md](docs/STEAMVR_INTEGRATION.md) §5.
 
 ## How it works
 
@@ -23,7 +27,7 @@ D-Bus status/control ◄────────►│  (Rust daemon) │   EIS/
 GNOME Shell extension ◄──► D-Bus (io.github.gnomevrbridge)              ▲    ▲
   spawns + supervises the daemon,                        │    │
   indicator, status menu, reconnect/debug         physical kbd/mouse ───┘    │
-                                          WayVR uinput devices ──────────────┘
+   VR-controller input: vr-forward ──► same socket        (one seat, no grab)
 ```
 
 - **The extension is self-contained**: it bundles the daemon binary
@@ -40,8 +44,11 @@ GNOME Shell extension ◄──► D-Bus (io.github.gnomevrbridge)              
 - **Mutter's InputCapture is never used** — it intercepts all seat input by
   design (it stole control once during research; documented in
   [docs/TESTING.md](docs/TESTING.md) §2).
-- Kernel-path devices (e.g. WayVR's uinput emulation) coexist with the EIS
-  path — proven by the concurrent test suite.
+- **Scope: SteamVR only.** VR-controller input is forwarded by this
+  project's own `vr-forward` (SteamVR → bridge socket → EIS). Third-party
+  overlays are out of scope. The kernel uinput path exists only in the test
+  harness (uinput-sim) — its coexistence with the EIS path is proven by the
+  concurrent test suite.
 - Consent: expect **at most one portal dialog per login** (first daemon
   start asks; reconnects and same-path restarts don't re-ask — verified).
 - The daemon supervises its session (exponential-backoff reconnect) and
@@ -52,9 +59,10 @@ GNOME Shell extension ◄──► D-Bus (io.github.gnomevrbridge)              
 | Path | What it is |
 |---|---|
 | `bridge/` | Rust daemon: libei/liboeffis FFI, unix-socket input interface, D-Bus service (zbus), reconnect supervisor |
+| `forwarder/` | `vr-forward` (Rust, OpenVR): SteamVR controller input forwarder — probe phase done, forward mode in development |
 | `extension/` | GNOME Shell extension (GJS): panel indicator, status menu, reconnect + debug toggle, **daemon supervisor** (bundles + spawns + respawns the daemon) |
 | `prototype/` | The C prototype that proved the EIS approach (`eis-proto`) — kept as reference |
-| `tests/` | Automated harness: uinput simulator, GTK4 test target, orchestrator, analyzer, D-Bus & extension tests |
+| `tests/` | Automated harness: uinput simulator, GTK4 test target, orchestrator, analyzer, app-delivery matrix, D-Bus & extension tests, AT-SPI observation helper |
 | `scripts/` | `start-bridge.sh`, `stop-bridge.sh`, `soak-test.sh`, `check-vr-stack.sh`, `diagnose-pipewire.sh` |
 | `packaging/` | `install.sh` / `uninstall.sh` — user-level only (no sudo, no systemd) |
 | `docs/` | RESEARCH, TESTING, VR_INPUT_PROTOCOL, STEAMVR_INTEGRATION, PIPEWIRE_DIAGNOSTICS |
@@ -80,7 +88,7 @@ mouse/keyboard during the run):
 ```bash
 ./packaging/install.sh      # build + bundle the daemon into the extension,
                             # install the extension, enable it at next login
-./packaging/uninstall.sh    # reverses everything; WayVR/SteamVR untouched
+./packaging/uninstall.sh    # reverses everything; SteamVR/VR drivers untouched
 ```
 
 The extension **is** the service: it spawns and supervises its bundled
@@ -94,22 +102,25 @@ Dev alternative: `scripts/start-bridge.sh` runs the daemon manually — the
 extension *adopts* a running daemon instead of spawning its own (and never
 kills one it didn't spawn).
 
-## VR integration (SteamVR + WayVR)
+## VR integration (SteamVR only)
 
 See [docs/STEAMVR_INTEGRATION.md](docs/STEAMVR_INTEGRATION.md): architecture
-of the full stack, WayVR configuration guidance (your `Uinput` emulation
-method is the proven pairing), and the **manual VR-session test checklist**.
+of the full stack, how to run it, and the **manual VR-session test
+checklist**. The PSVR2 controller input surface (what the driver exposes to
+OpenVR, legacy vs action view, mapping proposal) is documented in
+[docs/PSVR2_INPUT_SURFACE.md](docs/PSVR2_INPUT_SURFACE.md).
 
 ## Testing summary
 
 | Suite | Result |
 |---|---|
 | Simultaneous input vs production daemon (`run-simultaneous-test.sh`) | **13/13 PASS** |
+| EIS delivery matrix (`run-app-matrix-test.sh`: native Wayland, XWayland, scroll) | **15/15 PASS** |
 | D-Bus service (`tests/dbus-test.py`) | **10/10 PASS** (incl. live Reconnect) |
 | 30-min soak (`scripts/soak-test.sh`) | see docs/TESTING.md §6 |
 | PipeWire/portal diagnostics (`scripts/diagnose-pipewire.sh`) | 11 OK / 3 benign WARN / 0 FAIL |
 | VR stack check (`scripts/check-vr-stack.sh`) | 7 OK / 2 expected-WARN (VR off) / 0 FAIL |
-| Live VR session (Test 10) | **pending** — checklist ready |
+| Live VR session (Test 10) | **pending** — checklist ready; vr-forward forward mode next |
 
 Details, evidence and reproduction steps: [docs/TESTING.md](docs/TESTING.md).
 
@@ -127,9 +138,9 @@ Details, evidence and reproduction steps: [docs/TESTING.md](docs/TESTING.md).
   cursor; last motion wins (by design — two cursors were never a goal).
 - **Extension needs a shell restart** for first load (GNOME limitation, not
   ours); it self-heals afterwards.
-- **WayVR `Wayland virtual` emulation + bridge = two EIS clients** — a
-  plausible but *untested* pairing. `Uinput` + bridge is the proven one.
-- Live SteamVR/WayVR session behavior: pending the §5 checklist.
+- **VR-controller input needs `vr-forward`** (in development): without it,
+  VR controllers drive only the SteamVR UI — nothing reaches desktop apps.
+- Live SteamVR session behavior: pending the §5 checklist.
 
 ## Documentation
 
@@ -139,8 +150,10 @@ Details, evidence and reproduction steps: [docs/TESTING.md](docs/TESTING.md).
 3. [docs/VR_INPUT_PROTOCOL.md](docs/VR_INPUT_PROTOCOL.md) — socket + D-Bus
    interface specification
 4. [docs/STEAMVR_INTEGRATION.md](docs/STEAMVR_INTEGRATION.md) — VR stack
-   guide + manual test checklist
-5. [docs/PIPEWIRE_DIAGNOSTICS.md](docs/PIPEWIRE_DIAGNOSTICS.md) — capture
+   guide + manual test checklist + delivery verification record
+5. [docs/PSVR2_INPUT_SURFACE.md](docs/PSVR2_INPUT_SURFACE.md) — PSVR2 Sense
+   controller input surface (driver source + profiles) and mapping proposal
+6. [docs/PIPEWIRE_DIAGNOSTICS.md](docs/PIPEWIRE_DIAGNOSTICS.md) — capture
    diagnostics + failure-mode reference
 
 ## License
