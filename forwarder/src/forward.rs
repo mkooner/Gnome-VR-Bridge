@@ -53,6 +53,11 @@ pub struct Config {
     pub click_off: f32,          // pull below this re-arms (hysteresis)
     pub click_button: &'static str,
 
+    // --- right click: face button -> click right ---
+    pub right_click_bit: Option<u32>, // legacy button bit (Some(2) = Grip
+                                      // = R1 squeeze on the right controller)
+    pub right_click_hand: Hand,       // which hand carries that button
+
     // --- double-click: trigger double-tap ---
     pub double_tap: bool,        // a bounce + repull fires a 2nd click (=> double-click)
     pub double_dip: f32,         // pull must drop below this between taps
@@ -83,6 +88,8 @@ impl Default for Config {
             click_on: 0.55,
             click_off: 0.35,
             click_button: "left",
+            right_click_bit: Some(2), // Grip = R1 squeeze (legacy binding table)
+            right_click_hand: Hand::Right,
             double_tap: true,
             double_dip: 0.45,
             double_window: Duration::from_millis(400),
@@ -106,6 +113,7 @@ pub struct Forwarder {
     trigger_clicked: bool,
     trigger_dipped: bool,
     last_click: Option<Instant>,
+    right_click_held: bool,
     last_scroll: Option<Instant>,
     key_held: Vec<bool>,
 }
@@ -118,6 +126,7 @@ impl Forwarder {
             trigger_clicked: false,
             trigger_dipped: false,
             last_click: None,
+            right_click_held: false,
             last_scroll: None,
             key_held: vec![false; n],
         }
@@ -175,6 +184,24 @@ impl Forwarder {
                 // partial release into the double-tap band: a repull within
                 // double_window fires the 2nd click without a full release
                 self.trigger_dipped = true;
+            }
+        }
+
+        // right click: grip/face button -> click right (edge-triggered; the
+        // bridge's click is an atomic press+release, so no hold semantics)
+        if let Some(bit) = self.cfg.right_click_bit {
+            let st = match self.cfg.right_click_hand {
+                Hand::Left => left,
+                Hand::Right => right,
+            };
+            if let Some(s) = st {
+                let pressed = s.button_pressed & (1u64 << bit) != 0;
+                if pressed && !self.right_click_held {
+                    cmds.push("click right".to_string());
+                    self.right_click_held = true;
+                } else if !pressed {
+                    self.right_click_held = false;
+                }
             }
         }
 
@@ -351,7 +378,7 @@ pub fn run_forward() {
     }
 
     println!("[forward] bridge ready; controllers left={left:?} right={right:?}");
-    println!("[forward] mapping: right-stick=pointer  R2=click (double-tap=double-click)  left-stick=scroll  (Ctrl-C to stop)");
+    println!("[forward] mapping: right-stick=pointer  R2=click (double-tap=double-click)  R1(grip)=right-click  left-stick=scroll  (Ctrl-C to stop)");
 
     let mut fwd = Forwarder::new(Config::default());
     let mut last = Instant::now();
@@ -526,6 +553,8 @@ pub fn run_sim() {
     rs_released.axis[1].x = 0.1; // below click_off (0.35) -> re-arms
     let mut rs_right = idle();
     rs_right.axis[0] = axis(1.0, 0.0); // stick full right
+    let mut rs_grip = idle();
+    rs_grip.button_pressed = 1u64 << 2; // R1 grip press -> right-click
     let mut ls_down = idle();
     ls_down.axis[0] = axis(0.0, 0.8); // left stick down
 
@@ -539,6 +568,8 @@ pub fn run_sim() {
         ("R2 repulled -> 2nd click (double-click)", idle(), rs_pull),
         ("R2 full release -> re-arm", idle(), rs_released),
         ("R2 pulled again -> click", idle(), rs_pull),
+        ("R1 grip -> right-click", idle(), rs_grip),
+        ("grip held -> no repeat", idle(), rs_grip),
         ("left-stick -> scroll", ls_down, idle()),
     ];
 
@@ -714,6 +745,42 @@ mod tests {
                         Duration::from_millis(10));
         assert_eq!(c2, vec!["click left".to_string()],
                      "deferred click fires once the gap elapses");
+    }
+
+    #[test]
+    fn right_click_from_grip_button_edge_triggered() {
+        let mut f = Forwarder::new(Config::default());
+        let t0 = Instant::now();
+        let dt = Duration::from_millis(10);
+        let mut grip = idle();
+        grip.button_pressed = 1u64 << 2; // Grip bit = R1 squeeze (right hand)
+
+        let c1 = f.step(None, Some(&grip), t0, dt);
+        assert_eq!(c1, vec!["click right".to_string()], "grip press fires right-click");
+        let c2 = f.step(None, Some(&grip), t0 + dt, dt);
+        assert!(c2.is_empty(), "held grip must not repeat");
+        let c3 = f.step(None, Some(&idle()), t0 + 2 * dt, dt);
+        assert!(c3.is_empty(), "release produces no command");
+        let c4 = f.step(None, Some(&grip), t0 + 3 * dt, dt);
+        assert_eq!(c4, vec!["click right".to_string()], "second squeeze fires again");
+    }
+
+    #[test]
+    fn right_click_ignores_other_hand_and_unbound_bit() {
+        // left-hand grip press must NOT fire the right-hand binding
+        let mut f = Forwarder::new(Config::default());
+        let mut lgrip = idle();
+        lgrip.button_pressed = 1u64 << 2;
+        let c = f.step(Some(&lgrip), None, Instant::now(), Duration::from_millis(10));
+        assert!(c.is_empty(), "left-hand bit must not fire the right-hand binding");
+        // and with the binding disabled, nothing fires
+        let mut cfg = Config::default();
+        cfg.right_click_bit = None;
+        let mut f2 = Forwarder::new(cfg);
+        let mut rgrip = idle();
+        rgrip.button_pressed = 1u64 << 2;
+        let c2 = f2.step(None, Some(&rgrip), Instant::now(), Duration::from_millis(10));
+        assert!(c2.is_empty(), "None binding disables right-click");
     }
 
     #[test]
