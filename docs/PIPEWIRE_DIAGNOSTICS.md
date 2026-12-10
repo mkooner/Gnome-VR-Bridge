@@ -72,11 +72,90 @@ machine).
 3. While the VR session is live, re-run the diagnostic: the PipeWire graph
    should now show capture-related nodes.
 
+## Incident analysis: green screen in VR desktop view (2026-12-09)
+
+Symptom reported by the user: *"mouse moves on the screen but all I see is a
+green screen"* — the SteamVR desktop view showed no desktop video.
+
+### What the logs showed (session of 14:31–14:39)
+
+```
+14:28:31  user session transition (gnome-shell shut down; new shell 14:28:40)
+14:28:35  xdg-desktop-portal-gnome FAILS to start during the transition:
+          "Dependency failed for Portal service (GNOME implementation)"
+14:31:28  SteamVR: CDesktopCapturePipeWire: Opening DRM render node /dev/dri/renderD128
+14:31:29  CDesktopCapturePipeWire: Failed to request the sources:
+          GDBus.Error:org.freedesktop.portal.Error.InvalidArgument: Unavailable cursor mode 2
+14:38:59  (after Steam restart) ">>> Starting desktop stream" ->
+          "WARNING: Desktop capture unavailable, try running Steam with -pipewire"
+          (misleading: -pipewire was already active; same capture failure)
+14:17-14:28  portal-gnome spam: "Failed to stop screen cast session: Session not started"
+```
+
+No frames ever reached the desktop view -> the in-headset desktop surface stayed
+uninitialized -> **green screen**. The bridge (input path) was unaffected: the
+pointer was still moving because input flows through the RemoteDesktop/EIS path,
+which is independent of capture.
+
+### Root cause
+
+The portal frontend validates a ScreenCast `cursor_mode` request against the
+backend's advertised `AvailableCursorModes` bitmask (spec v5: 1=Hidden,
+2=Embedded, 4=Metadata) and rejects non-advertised modes with
+`InvalidArgument: Unavailable cursor mode N` *before* the session can start.
+Steam requests Embedded (2). At 14:31 the ScreenCast backend registered with
+the frontend was in a degraded state — the gnome backend had failed to start
+during the 14:28 session transition, and on this machine the leftover
+`hyprland-portals.conf` (`default = hyprland;gtk`) governs backend selection.
+Same failure class as the 17:32 stale-environment incident (see the table
+above): **session transitions are the risk window for the whole portal stack.**
+
+Related upstream reports of the same rejection mechanism (other compositors /
+Steam versions): jay#1139, ValveSoftware/steam-for-linux#13814,
+galister/WlxOverlay#25.
+
+### Verification that the current stack accepts Steam's request
+
+After `systemctl --user restart xdg-desktop-portal` (17:44), the frontend
+advertises `AvailableCursorModes=7` (Hidden|Embedded|Metadata), interface v5,
+and `tests/screencast-probe.py` reproduced Steam's exact request
+(`types=MONITOR, cursor_mode=2`) — **accepted in 0.0 s**. Full end-to-end run
+(2026-12-09 18:3x, consent granted): session **started in 1.4 s**, Mutter
+created the video stream (PW node `gnome-shell`, class `Stream/Output/Video`),
+and grabbed frames measured **3840×2160, mean RGB=(28,31,36)** — real desktop
+content, not green/uninitialized buffers. So the 14:31 rejection was transient
+degraded portal state, not a permanent GNOME/Steam incompatibility, and the
+capture path (portal → Mutter → PipeWire → consumer) delivers valid video.
+
+### Tool: tests/screencast-probe.py
+
+End-to-end ScreenCast probe (CreateSession -> SelectSources -> Start ->
+PipeWire inspection):
+
+- `--modes 2` (default) reproduces Steam's exact request; `--modes 1,2,4`
+  sweeps the cursor-mode bitmask (one consent dialog per mode).
+- `--capture` inspects the live PipeWire graph while the session runs
+  (stream node, size/format/framerate).
+- `--grab` saves real frames (`pipewiresrc` + PNG) and reports mean RGB per
+  frame — an all-green mean identifies uninitialized/garbage buffers.
+- Exit code 0 = at least one mode started.
+
+Notes: the first ScreenCast Start of a login prompts for consent (choose
+monitor + Share); there is no persisted token for the probe (apps can persist
+with `persist_mode`/`restore_token` — WayVR does, see
+`~/.config/wayvr/conf.d/pw_tokens.yaml`). The portal API here (xdg-desktop-
+portal 1.22.1, interface v5) returns the Request object path directly from
+each method; the real result arrives via `Request::Response` on that path —
+and *stale* Response signals from earlier requests can arrive at any time, so
+clients must correlate by path (the probe does).
+
 ## Failure-mode quick reference
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
-| Bridge: consent dialog never appears | portal backend not gnome / RemoteDesktop missing | re-run diagnostic; check hyprland-portals.conf; `systemctl --user restart xdg-desktop-portal` |
+| VR desktop view **green/blank**, mouse moves but no desktop video | SteamVR desktop capture never got frames. Direct cause seen 2026-12-09: `CDesktopCapturePipeWire: Failed to request the sources: ... InvalidArgument: Unavailable cursor mode 2` — the portal frontend rejected the request because the ScreenCast backend registered at that moment did not advertise Embedded cursor mode. Trigger: portal stack left **degraded by a session transition** (see incident analysis below). | `systemctl --user restart xdg-desktop-portal`, then verify with `tests/screencast-probe.py` and `scripts/check-vr-stack.sh`; retry the VR session |
+| Bridge: `Failed to get RemoteDesktop.version` / dialog never appears / RemoteDesktop interface missing | Portal started during a session transition with a **stale desktop environment** (observed: `XDG_CURRENT_DESKTOP=Hyprland`, `DESKTOP_SESSION=plasma` on a GNOME session) → wrong backend selection | `systemctl --user restart xdg-desktop-portal` (2026-12-09: fixed it; RemoteDesktop/ScreenCast re-appeared, daemon reconnected). Verify: `scripts/check-vr-stack.sh` |
+| Bridge: consent dialog never appears (portal healthy) | portal backend not gnome / RemoteDesktop missing | re-run diagnostic; check hyprland-portals.conf |
 | Bridge: session fails after approval | EIS fd handshake issue | daemon log (`/tmp/opencode/gvrb/bridge.log`); Mutter version compatibility (51.x proven) |
 | VR desktop view black/frozen | ScreenCast portal or PipeWire capture broken | diagnostic §portals; test with another capture app; check NVIDIA driver |
 | VR audio missing | pipewire-pulse / wireplumber | `systemctl --user restart wireplumber pipewire-pulse` |
