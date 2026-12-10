@@ -87,8 +87,8 @@ scripts/diagnose-pipewire.sh       # capture/plumbing (docs/PIPEWIRE_DIAGNOSTICS
 # 2. VR input forwarding (until an auto-start component exists):
 #    a) confirm the controller surface once per driver/session change:
 forwarder/target/release/vr-forward probe 45   # timestamped bit/axis log
-#    b) then forward live (right-stick=pointer, R2=click with double-tap =>
-#       double-click, R1(grip)=right-click, left-stick=scroll):
+#    b) then forward live (right-stick=pointer, R2/L2=click with double-tap
+#       => double-click, R1/L1(grip)=right-click, left-stick=scroll):
 forwarder/target/release/vr-forward forward    # Ctrl-C to stop
 #    (no VR session handy? `vr-forward sim` exercises the same mapping →
 #     bridge → EIS path with synthetic states.)

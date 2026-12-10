@@ -111,9 +111,9 @@ sim` drives the real bridge with synthetic states). Current defaults:
 | Control | Forwarded as | Bridge command | Config knob |
 |---|---|---|---|
 | Right stick | relative pointer motion (velocity, deadzone + accel curve) | `rel dx dy` | `pointer_*` |
-| R2 (analog pull) | left click (threshold + hysteresis: one click per pull) | `click left` | `click_*` |
-| R2 quick double-tap | second click within `double_window` (400 ms) → apps see a double-click; releasing only into the `double_dip` band (0.35–0.45) is enough between taps | `click left` ×2 | `double_*`, `click_min_gap` |
-| R1 grip press (Grip bit 2) | right click (edge-triggered, atomic press+release) | `click right` | `right_click_*` |
+| R2 / L2 (analog pull) | left click (threshold + hysteresis: one click per pull; independent state machine per hand) | `click left` | `click_*`, `left_click_enabled` |
+| R2 / L2 quick double-tap | second click within `double_window` (400 ms) → apps see a double-click; releasing only into the `double_dip` band (0.35–0.45) is enough between taps | `click left` ×2 | `double_*`, `click_min_gap` |
+| R1 / L1 grip press (Grip bit 2) | right click (edge-triggered, atomic press+release) | `click right` | `button_clicks` |
 | Left stick (Y) | wheel scroll (rate-limited while deflected) | `scroll ±N` | `scroll_*` |
 | Face buttons | keys — **unbound by default** (edge-triggered down/up) | `key <name> down/up` | `key_map` |
 | Create / Options | **not available via legacy view** — would need the action view (§5) | — | — |

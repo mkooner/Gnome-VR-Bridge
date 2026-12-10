@@ -3,10 +3,13 @@
 //! The mapping is derived from the driver's own input profiles and legacy
 //! binding (docs/PSVR2_INPUT_SURFACE.md):
 //!   * right stick   → `axis[0]`   → relative pointer motion (velocity)
-//!   * right trigger → `axis[1]`   → left click (analog threshold + hysteresis);
-//!                                    quick double-tap (release only into the
-//!                                    `double_dip` band, repull within
-//!                                    `double_window`) sends a 2nd click => double-click
+//!   * triggers R2/L2 → `axis[1]`  → left click (analog threshold +
+//!                                    hysteresis); quick double-tap (release
+//!                                    only into the `double_dip` band, repull
+//!                                    within `double_window`) sends a 2nd
+//!                                    click => double-click; one independent
+//!                                    state machine per hand
+//!   * grips R1/L1   → legacy Grip bit 2 → right click (edge-triggered)
 //!   * left stick    → `axis[0]`   → wheel scroll (rate-limited)
 //!   * face buttons  → A(bit 7) / AppMenu(bit 1) → keys (config-driven,
 //!     UNBOUND by default — see Config::key_map)
@@ -38,6 +41,15 @@ pub struct KeyBind {
     pub key: &'static str,
 }
 
+/// A grip/face button → mouse click binding (edge-triggered). Default binds
+/// both grips (legacy Grip bit 2) to right-click: R1 and L1.
+#[derive(Clone, Copy)]
+pub struct ButtonClick {
+    pub hand: Hand,
+    pub bit: u32,
+    pub button: &'static str, // "left" | "right" | "middle"
+}
+
 #[derive(Clone)]
 pub struct Config {
     // --- pointer: right stick -> rel motion ---
@@ -53,10 +65,14 @@ pub struct Config {
     pub click_off: f32,          // pull below this re-arms (hysteresis)
     pub click_button: &'static str,
 
-    // --- right click: face button -> click right ---
-    pub right_click_bit: Option<u32>, // legacy button bit (Some(2) = Grip
-                                      // = R1 squeeze on the right controller)
-    pub right_click_hand: Hand,       // which hand carries that button
+    // --- left trigger click: L2 mirrors R2 ---
+    pub left_click_enabled: bool, // L2 fires click_button with the same
+                                  // threshold/double-tap logic as R2 (its own
+                                  // independent state machine)
+
+    // --- button clicks: grip/face buttons -> mouse clicks ---
+    pub button_clicks: Vec<ButtonClick>, // edge-triggered; default binds both
+                                         // grips (legacy Grip bit 2) to right
 
     // --- double-click: trigger double-tap ---
     pub double_tap: bool,        // a bounce + repull fires a 2nd click (=> double-click)
@@ -88,8 +104,13 @@ impl Default for Config {
             click_on: 0.55,
             click_off: 0.35,
             click_button: "left",
-            right_click_bit: Some(2), // Grip = R1 squeeze (legacy binding table)
-            right_click_hand: Hand::Right,
+            left_click_enabled: true,
+            button_clicks: vec![
+                // R1 squeeze -> right-click (Grip bit, legacy binding table)
+                ButtonClick { hand: Hand::Right, bit: 2, button: "right" },
+                // L1 squeeze -> right-click (mirror)
+                ButtonClick { hand: Hand::Left, bit: 2, button: "right" },
+            ],
             double_tap: true,
             double_dip: 0.45,
             double_window: Duration::from_millis(400),
@@ -105,15 +126,63 @@ impl Default for Config {
 
 // ------------------------------------------------------------- forwarder
 
+/// Per-trigger click state machine: edge + hysteresis + double-tap.
+/// One instance per hand so L2 and R2 clicks are fully independent.
+struct TriggerState {
+    clicked: bool,
+    dipped: bool,
+    last_click: Option<Instant>,
+}
+
+impl TriggerState {
+    fn new() -> Self {
+        TriggerState { clicked: false, dipped: false, last_click: None }
+    }
+
+    /// `pull` = analog trigger value (0..1); appends click commands to `cmds`.
+    fn step(&mut self, pull: f32, now: Instant, cfg: &Config, cmds: &mut Vec<String>) {
+        if pull > cfg.click_on {
+            if !self.clicked {
+                // fresh pull: fire one click
+                cmds.push(format!("click {}", cfg.click_button));
+                self.clicked = true;
+                self.dipped = false;
+                self.last_click = Some(now);
+            } else if cfg.double_tap && self.dipped {
+                // second (or later) tap of a double/multi-tap: fires only
+                // within double_window of the previous click, and never
+                // closer than click_min_gap (bridge swallows <~20 ms bursts)
+                if let Some(t) = self.last_click {
+                    let since = now.duration_since(t);
+                    if since <= cfg.double_window && since >= cfg.click_min_gap {
+                        cmds.push(format!("click {}", cfg.click_button));
+                        self.last_click = Some(now);
+                        // keep dipped: further quick taps continue
+                    }
+                    // outside the window: hold this click until the trigger
+                    // is fully released below click_off
+                }
+            }
+        } else if pull < cfg.click_off {
+            // full release: re-arm
+            self.clicked = false;
+            self.dipped = false;
+        } else if self.clicked && pull < cfg.double_dip {
+            // partial release into the double-tap band: a repull within
+            // double_window fires the 2nd click without a full release
+            self.dipped = true;
+        }
+    }
+}
+
 /// Holds the edge/hysteresis state across frames and maps controller state to
 /// bridge command lines. `step` is pure w.r.t. OpenVR (only reads the passed
 /// states), so it is unit-testable with synthetic states.
 pub struct Forwarder {
     cfg: Config,
-    trigger_clicked: bool,
-    trigger_dipped: bool,
-    last_click: Option<Instant>,
-    right_click_held: bool,
+    right_trigger: TriggerState,
+    left_trigger: TriggerState,
+    button_held: Vec<bool>,
     last_scroll: Option<Instant>,
     key_held: Vec<bool>,
 }
@@ -121,12 +190,12 @@ pub struct Forwarder {
 impl Forwarder {
     pub fn new(cfg: Config) -> Self {
         let n = cfg.key_map.len();
+        let b = cfg.button_clicks.len();
         Forwarder {
             cfg,
-            trigger_clicked: false,
-            trigger_dipped: false,
-            last_click: None,
-            right_click_held: false,
+            right_trigger: TriggerState::new(),
+            left_trigger: TriggerState::new(),
+            button_held: vec![false; b],
             last_scroll: None,
             key_held: vec![false; n],
         }
@@ -150,57 +219,36 @@ impl Forwarder {
             }
         }
 
-        // click: right trigger -> click (edge + hysteresis + double-tap)
+        // click: right trigger (R2) -> click (edge + hysteresis + double-tap)
         if let Some(rs) = right {
             let ai = self.cfg.click_axis.min(rs.axis.len() - 1);
             let pull = if self.cfg.click_use_y { rs.axis[ai].y } else { rs.axis[ai].x };
-            if pull > self.cfg.click_on {
-                if !self.trigger_clicked {
-                    // fresh pull: fire one click
-                    cmds.push(format!("click {}", self.cfg.click_button));
-                    self.trigger_clicked = true;
-                    self.trigger_dipped = false;
-                    self.last_click = Some(now);
-                } else if self.cfg.double_tap && self.trigger_dipped {
-                    // second (or later) tap of a double/multi-tap: fires only
-                    // within double_window of the previous click, and never
-                    // closer than click_min_gap (bridge swallows <~20 ms bursts)
-                    if let Some(t) = self.last_click {
-                        let since = now.duration_since(t);
-                        if since <= self.cfg.double_window && since >= self.cfg.click_min_gap {
-                            cmds.push(format!("click {}", self.cfg.click_button));
-                            self.last_click = Some(now);
-                            // keep trigger_dipped: further quick taps continue
-                        }
-                        // outside the window: hold this click until the trigger
-                        // is fully released below click_off
-                    }
-                }
-            } else if pull < self.cfg.click_off {
-                // full release: re-arm
-                self.trigger_clicked = false;
-                self.trigger_dipped = false;
-            } else if self.trigger_clicked && pull < self.cfg.double_dip {
-                // partial release into the double-tap band: a repull within
-                // double_window fires the 2nd click without a full release
-                self.trigger_dipped = true;
+            self.right_trigger.step(pull, now, &self.cfg, &mut cmds);
+        }
+
+        // click: left trigger (L2) -> click, same machine, independent state
+        if self.cfg.left_click_enabled {
+            if let Some(ls) = left {
+                let ai = self.cfg.click_axis.min(ls.axis.len() - 1);
+                let pull = if self.cfg.click_use_y { ls.axis[ai].y } else { ls.axis[ai].x };
+                self.left_trigger.step(pull, now, &self.cfg, &mut cmds);
             }
         }
 
-        // right click: grip/face button -> click right (edge-triggered; the
-        // bridge's click is an atomic press+release, so no hold semantics)
-        if let Some(bit) = self.cfg.right_click_bit {
-            let st = match self.cfg.right_click_hand {
+        // button clicks: grip/face buttons -> mouse clicks (edge-triggered;
+        // the bridge's click is an atomic press+release, so no hold semantics)
+        for (i, bc) in self.cfg.button_clicks.iter().enumerate() {
+            let st = match bc.hand {
                 Hand::Left => left,
                 Hand::Right => right,
             };
             if let Some(s) = st {
-                let pressed = s.button_pressed & (1u64 << bit) != 0;
-                if pressed && !self.right_click_held {
-                    cmds.push("click right".to_string());
-                    self.right_click_held = true;
+                let pressed = s.button_pressed & (1u64 << bc.bit) != 0;
+                if pressed && !self.button_held[i] {
+                    cmds.push(format!("click {}", bc.button));
+                    self.button_held[i] = true;
                 } else if !pressed {
-                    self.right_click_held = false;
+                    self.button_held[i] = false;
                 }
             }
         }
@@ -378,7 +426,7 @@ pub fn run_forward() {
     }
 
     println!("[forward] bridge ready; controllers left={left:?} right={right:?}");
-    println!("[forward] mapping: right-stick=pointer  R2=click (double-tap=double-click)  R1(grip)=right-click  left-stick=scroll  (Ctrl-C to stop)");
+    println!("[forward] mapping: right-stick=pointer  R2/L2=click (double-tap=double-click)  R1/L1(grip)=right-click  left-stick=scroll  (Ctrl-C to stop)");
 
     let mut fwd = Forwarder::new(Config::default());
     let mut last = Instant::now();
@@ -555,6 +603,10 @@ pub fn run_sim() {
     rs_right.axis[0] = axis(1.0, 0.0); // stick full right
     let mut rs_grip = idle();
     rs_grip.button_pressed = 1u64 << 2; // R1 grip press -> right-click
+    let mut ls_pull = idle();
+    ls_pull.axis[1].x = 0.8; // L2 pulled -> click
+    let mut ls_grip = idle();
+    ls_grip.button_pressed = 1u64 << 2; // L1 grip press -> right-click
     let mut ls_down = idle();
     ls_down.axis[0] = axis(0.0, 0.8); // left stick down
 
@@ -570,6 +622,8 @@ pub fn run_sim() {
         ("R2 pulled again -> click", idle(), rs_pull),
         ("R1 grip -> right-click", idle(), rs_grip),
         ("grip held -> no repeat", idle(), rs_grip),
+        ("L2 pulled -> click", ls_pull, idle()),
+        ("L1 grip -> right-click", ls_grip, idle()),
         ("left-stick -> scroll", ls_down, idle()),
     ];
 
@@ -766,21 +820,47 @@ mod tests {
     }
 
     #[test]
-    fn right_click_ignores_other_hand_and_unbound_bit() {
-        // left-hand grip press must NOT fire the right-hand binding
+    fn left_grip_fires_right_click_too() {
         let mut f = Forwarder::new(Config::default());
+        let t0 = Instant::now();
+        let dt = Duration::from_millis(10);
         let mut lgrip = idle();
-        lgrip.button_pressed = 1u64 << 2;
-        let c = f.step(Some(&lgrip), None, Instant::now(), Duration::from_millis(10));
-        assert!(c.is_empty(), "left-hand bit must not fire the right-hand binding");
-        // and with the binding disabled, nothing fires
+        lgrip.button_pressed = 1u64 << 2; // left Grip bit (L1)
+        let c1 = f.step(Some(&lgrip), None, t0, dt);
+        assert_eq!(c1, vec!["click right".to_string()], "L1 grip fires right-click");
+        let c2 = f.step(Some(&lgrip), None, t0 + dt, dt);
+        assert!(c2.is_empty(), "held L1 must not repeat");
+    }
+
+    #[test]
+    fn left_trigger_clicks_with_double_tap() {
+        let mut f = Forwarder::new(Config::default());
+        let t0 = Instant::now();
+        let dt = Duration::from_millis(50);
+        let mut pulled = idle();
+        pulled.axis[1].x = 0.8; // L2 pulled past click_on
+        let mut dip = idle();
+        dip.axis[1].x = 0.42;   // partial release into the double-tap band
+
+        let c1 = f.step(Some(&pulled), None, t0, dt);
+        assert_eq!(c1, vec!["click left".to_string()], "L2 pull clicks");
+        let c2 = f.step(Some(&dip), None, t0 + dt, dt);
+        assert!(c2.is_empty(), "the dip alone must not fire");
+        let c3 = f.step(Some(&pulled), None, t0 + 2 * dt, dt);
+        assert_eq!(c3, vec!["click left".to_string()], "L2 repull = 2nd click");
+    }
+
+    #[test]
+    fn left_side_can_be_disabled() {
         let mut cfg = Config::default();
-        cfg.right_click_bit = None;
-        let mut f2 = Forwarder::new(cfg);
-        let mut rgrip = idle();
-        rgrip.button_pressed = 1u64 << 2;
-        let c2 = f2.step(None, Some(&rgrip), Instant::now(), Duration::from_millis(10));
-        assert!(c2.is_empty(), "None binding disables right-click");
+        cfg.left_click_enabled = false;
+        cfg.button_clicks.clear();
+        let mut f = Forwarder::new(cfg);
+        let mut pulled = idle();
+        pulled.axis[1].x = 0.8;
+        pulled.button_pressed = 1u64 << 2;
+        let c = f.step(Some(&pulled), None, Instant::now(), Duration::from_millis(10));
+        assert!(c.is_empty(), "disabled config must silence L2 + L1");
     }
 
     #[test]
