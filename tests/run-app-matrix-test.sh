@@ -270,6 +270,51 @@ kill -9 "$fp1" "$fp2" 2>/dev/null
 wait "$fp1" "$fp2" 2>/dev/null
 echo
 
+echo "== Phase 5: double-click delivery (injection path, no VR)"
+# Proves two EIS clicks at the same position are seen by the app as a
+# double-click when spaced within GNOME's double-click window (400 ms here,
+# org.gnome.desktop.peripherals.mouse), and NOT when spaced beyond it.
+# GTK's multipress gesture reports the press count (n_press=2 => double).
+dlog="$OUT/doubleclick.log"
+rm -f "$dlog"
+python3 "$ROOT/tests/test-target.py" "$dlog" >/dev/null 2>&1 &
+dpid=$!; PIDS+=("$dpid"); sleep 3
+
+"$BRIDGE" abs 1536 864 >/dev/null; sleep 0.4
+
+# Negative control: two clicks ~600 ms apart must stay two singles.
+"$BRIDGE" click >/dev/null; sleep 0.6
+"$BRIDGE" click >/dev/null; sleep 0.6
+n_slow="$(grep -c $'\tCLICK\t' "$dlog")"
+dbl_slow="$(grep -c $'\tDOUBLE_CLICK\t' "$dlog")"
+if [ "$n_slow" -eq 2 ] && [ "$dbl_slow" -eq 0 ]; then
+	ok "double-click: slow pair (~600 ms) stays two singles"
+else
+	bad "double-click: slow pair (~600 ms) stays two singles" "$n_slow clicks, $dbl_slow dbl"
+fi
+
+# Positive: two clicks ~120 ms apart (plus client spawn overhead) must
+# register as a double-click. The 0.6 s pause above guarantees the prior
+# pair cannot bleed into this one's multipress sequence.
+"$BRIDGE" click >/dev/null; sleep 0.12
+"$BRIDGE" click >/dev/null; sleep 0.6
+if grep -q $'\tDOUBLE_CLICK\t' "$dlog"; then
+	ok "double-click: fast pair registers as DOUBLE_CLICK (GTK n_press=2)"
+else
+	bad "double-click: fast pair registers as DOUBLE_CLICK" "no DOUBLE_CLICK in log"
+fi
+
+n_all="$(grep -c $'\tCLICK\t' "$dlog")"
+if [ "$n_all" -eq 4 ]; then
+	ok "double-click: all 4 click events delivered (no drops/dupes)"
+else
+	bad "double-click: all 4 click events delivered" "got $n_all of 4"
+fi
+
+kill -9 "$dpid" 2>/dev/null
+wait "$dpid" 2>/dev/null
+echo
+
 echo "=========================================="
 echo "PASS=$PASS FAIL=$FAIL SKIP=$SKIP   (logs: $OUT)"
 [ "$FAIL" -eq 0 ] && echo "RESULT: ALL DELIVERY CHECKS PASSED" || echo "RESULT: FAILURES PRESENT"

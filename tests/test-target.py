@@ -114,7 +114,12 @@ class Target:
             # the gesture's current-button property (1=left,2=middle,3=right)
             button = gesture.get_current_button()
             btn = {1: "left", 2: "middle", 3: "right"}.get(button, f"btn{button}")
-            self.log("CLICK", f"x={int(x)} y={int(y)} button={btn} count={self.clicks}")
+            self.log("CLICK", f"x={int(x)} y={int(y)} button={btn} count={self.clicks} npress={n_press}")
+            # GTK's multipress counts consecutive presses within the
+            # double-click window (XSETTINGS double-click time, 400 ms here)
+            # as one gesture: n_press=2 means the app saw a DOUBLE-CLICK.
+            if n_press >= 2:
+                self.log("DOUBLE_CLICK", f"x={int(x)} y={int(y)} button={btn} npress={n_press}")
             self.update_label()
 
         click.connect("pressed", on_pressed)
