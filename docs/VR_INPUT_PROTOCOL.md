@@ -33,7 +33,8 @@ avoid flooding (see limitations).
 |---|---|---|
 | `abs <x> <y>` | `abs 1536 864` | Absolute move via the shared absolute-pointer device. Coordinates are in the EIS device space (see *Coordinate spaces* below). |
 | `rel <dx> <dy>` | `rel 10 -5` | Relative move via the virtual pointer device. |
-| `click [btn]` | `click` / `click right` / `click 0x111` | Press+release. `btn`: `left` (default), `right`, `middle`, `side`, `extra`, or numeric (`0x…` hex / decimal). |
+| `click [btn]` | `click` / `click right` / `click 0x111` | Atomic press+release. `btn`: `left` (default), `right`, `middle`, `side`, `extra`, or numeric (`0x…` hex / decimal). |
+| `button down\|up [btn]` | `button down left` / `button up right` | Hold/release a pointer button **without** an immediate release — the drag primitive (`button down` → motions → `button up`). Same `btn` spec as `click`. A client that disconnects while a button is held gets it auto-released (R6 cleanup). |
 | `scroll <steps>` | `scroll 3` | Wheel steps; positive = down. Converted to libei discrete values (±120/step). |
 
 ### Keyboard
@@ -72,8 +73,8 @@ Key names: `a`–`z`, `0`–`9`, `enter`/`return`, `space`, `tab`, `esc`,
     "keyboard":    {"name": "virtual keyboard", "ready": true}
   },
   "stats": {
-    "commands_total": 0, "motions": 0, "clicks": 0, "scrolls": 0,
-    "keys": 0, "typed_chars": 0, "reconnects": 0,
+    "commands_total": 0, "motions": 0, "clicks": 0, "buttons": 0,
+    "scrolls": 0, "keys": 0, "typed_chars": 0, "reconnects": 0,
     "sessions_started": 1, "errors": 0, "dropped_not_ready": 0
   },
   "last_abs": {"x": 1536.0, "y": 864.0, "age_ms": 4210},

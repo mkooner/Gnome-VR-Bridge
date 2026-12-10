@@ -3,12 +3,13 @@
 //! The mapping is derived from the driver's own input profiles and legacy
 //! binding (docs/PSVR2_INPUT_SURFACE.md):
 //!   * right stick   → `axis[0]`   → relative pointer motion (velocity)
-//!   * triggers R2/L2 → `axis[1]`  → left click (analog threshold +
-//!                                    hysteresis); quick double-tap (release
-//!                                    only into the `double_dip` band, repull
-//!                                    within `double_window`) sends a 2nd
-//!                                    click => double-click; one independent
-//!                                    state machine per hand
+//!   * triggers R2/L2 → `axis[1]`  → held left button (faithful mouse
+//!                                    semantics): pull past `click_on`
+//!                                    presses, release below `click_off`
+//!                                    lifts. Tap = click; quick double-tap =
+//!                                    double-click (the app's own timer
+//!                                    detects it); hold + stick = drag.
+//!                                    One state machine per hand.
 //!   * grips R1/L1   → legacy Grip bit 2 → right click (edge-triggered)
 //!   * left stick    → `axis[0]`   → wheel scroll (rate-limited)
 //!   * face buttons  → A(bit 7) / AppMenu(bit 1) → keys (config-driven,
@@ -58,29 +59,23 @@ pub struct Config {
     pub pointer_accel: f32,      // 1.0 = linear; >1 accelerates toward full tilt
     pub pointer_y_invert: bool,  // flip stick-Y sign (confirm live)
 
-    // --- click: right trigger -> click ---
-    pub click_axis: usize,       // which axis carries the trigger (1 = R2)
+    // --- trigger buttons: R2/L2 -> held left button ---
+    // tap = click, quick double-tap = double-click (the app's own timer
+    // detects it), hold + stick = drag. One state machine per hand.
+    pub click_axis: usize,       // which axis carries the trigger (1 = R2/L2)
     pub click_use_y: bool,       // trigger value in axis.y instead of axis.x
-    pub click_on: f32,           // pull above this fires a click (once)
-    pub click_off: f32,          // pull below this re-arms (hysteresis)
+    pub click_on: f32,           // pull above this presses the button
+    pub click_off: f32,          // pull below this releases it (hysteresis;
+                                 // keep >= ~0.45 so quick double-taps always
+                                 // produce two press/release cycles)
     pub click_button: &'static str,
 
-    // --- left trigger click: L2 mirrors R2 ---
-    pub left_click_enabled: bool, // L2 fires click_button with the same
-                                  // threshold/double-tap logic as R2 (its own
-                                  // independent state machine)
+    // --- left trigger: L2 mirrors R2 ---
+    pub left_click_enabled: bool,
 
     // --- button clicks: grip/face buttons -> mouse clicks ---
     pub button_clicks: Vec<ButtonClick>, // edge-triggered; default binds both
                                          // grips (legacy Grip bit 2) to right
-
-    // --- double-click: trigger double-tap ---
-    pub double_tap: bool,        // a bounce + repull fires a 2nd click (=> double-click)
-    pub double_dip: f32,         // pull must drop below this between taps
-                                 // (keep between click_off and click_on)
-    pub double_window: Duration, // two taps this close count as a double-click
-    pub click_min_gap: Duration, // minimum spacing between two clicks (bridge
-                                 // swallows bursts < ~20 ms; 30 ms is safe)
 
     // --- scroll: left stick -> wheel ---
     pub scroll_deadzone: f32,
@@ -102,7 +97,7 @@ impl Default for Config {
             click_axis: 1,
             click_use_y: false,
             click_on: 0.55,
-            click_off: 0.35,
+            click_off: 0.45,
             click_button: "left",
             left_click_enabled: true,
             button_clicks: vec![
@@ -111,10 +106,6 @@ impl Default for Config {
                 // L1 squeeze -> right-click (mirror)
                 ButtonClick { hand: Hand::Left, bit: 2, button: "right" },
             ],
-            double_tap: true,
-            double_dip: 0.45,
-            double_window: Duration::from_millis(400),
-            click_min_gap: Duration::from_millis(30),
             scroll_deadzone: 0.2,
             scroll_interval: Duration::from_millis(90),
             scroll_steps: 1,
@@ -126,51 +117,34 @@ impl Default for Config {
 
 // ------------------------------------------------------------- forwarder
 
-/// Per-trigger click state machine: edge + hysteresis + double-tap.
-/// One instance per hand so L2 and R2 clicks are fully independent.
+/// Per-trigger button state: faithful held-button forwarding (the drag
+/// primitive). Pulling past `click_on` presses the mouse button; releasing
+/// below `click_off` releases it. Everything else falls out naturally,
+/// exactly like a real mouse:
+///   * tap            = press+release        → click
+///   * quick double-tap = two press/release  → double-click (the APP detects
+///     it with its own double-click timer, like it does for a physical mouse)
+///   * hold + stick   = button held while the pointer moves → drag
+/// Hysteresis (`click_on` > `click_off`) prevents chatter from sensor noise;
+/// the gap is wide enough that threshold crossings cannot produce sub-20 ms
+/// event bursts.
 struct TriggerState {
-    clicked: bool,
-    dipped: bool,
-    last_click: Option<Instant>,
+    down: bool,
 }
 
 impl TriggerState {
     fn new() -> Self {
-        TriggerState { clicked: false, dipped: false, last_click: None }
+        TriggerState { down: false }
     }
 
-    /// `pull` = analog trigger value (0..1); appends click commands to `cmds`.
-    fn step(&mut self, pull: f32, now: Instant, cfg: &Config, cmds: &mut Vec<String>) {
-        if pull > cfg.click_on {
-            if !self.clicked {
-                // fresh pull: fire one click
-                cmds.push(format!("click {}", cfg.click_button));
-                self.clicked = true;
-                self.dipped = false;
-                self.last_click = Some(now);
-            } else if cfg.double_tap && self.dipped {
-                // second (or later) tap of a double/multi-tap: fires only
-                // within double_window of the previous click, and never
-                // closer than click_min_gap (bridge swallows <~20 ms bursts)
-                if let Some(t) = self.last_click {
-                    let since = now.duration_since(t);
-                    if since <= cfg.double_window && since >= cfg.click_min_gap {
-                        cmds.push(format!("click {}", cfg.click_button));
-                        self.last_click = Some(now);
-                        // keep dipped: further quick taps continue
-                    }
-                    // outside the window: hold this click until the trigger
-                    // is fully released below click_off
-                }
-            }
-        } else if pull < cfg.click_off {
-            // full release: re-arm
-            self.clicked = false;
-            self.dipped = false;
-        } else if self.clicked && pull < cfg.double_dip {
-            // partial release into the double-tap band: a repull within
-            // double_window fires the 2nd click without a full release
-            self.dipped = true;
+    /// `pull` = analog trigger value (0..1); appends button commands to `cmds`.
+    fn step(&mut self, pull: f32, cfg: &Config, button: &str, cmds: &mut Vec<String>) {
+        if pull > cfg.click_on && !self.down {
+            cmds.push(format!("button down {button}"));
+            self.down = true;
+        } else if pull < cfg.click_off && self.down {
+            cmds.push(format!("button up {button}"));
+            self.down = false;
         }
     }
 }
@@ -219,19 +193,20 @@ impl Forwarder {
             }
         }
 
-        // click: right trigger (R2) -> click (edge + hysteresis + double-tap)
+        // trigger buttons: R2/L2 -> held left button (tap=click, double-tap=
+        // double-click via the app's own timer, hold+stick=drag)
         if let Some(rs) = right {
             let ai = self.cfg.click_axis.min(rs.axis.len() - 1);
             let pull = if self.cfg.click_use_y { rs.axis[ai].y } else { rs.axis[ai].x };
-            self.right_trigger.step(pull, now, &self.cfg, &mut cmds);
+            self.right_trigger.step(pull, &self.cfg, self.cfg.click_button, &mut cmds);
         }
 
-        // click: left trigger (L2) -> click, same machine, independent state
+        // left trigger (L2) mirrors R2 (independent state)
         if self.cfg.left_click_enabled {
             if let Some(ls) = left {
                 let ai = self.cfg.click_axis.min(ls.axis.len() - 1);
                 let pull = if self.cfg.click_use_y { ls.axis[ai].y } else { ls.axis[ai].x };
-                self.left_trigger.step(pull, now, &self.cfg, &mut cmds);
+                self.left_trigger.step(pull, &self.cfg, self.cfg.click_button, &mut cmds);
             }
         }
 
@@ -426,7 +401,7 @@ pub fn run_forward() {
     }
 
     println!("[forward] bridge ready; controllers left={left:?} right={right:?}");
-    println!("[forward] mapping: right-stick=pointer  R2/L2=click (double-tap=double-click)  R1/L1(grip)=right-click  left-stick=scroll  (Ctrl-C to stop)");
+    println!("[forward] mapping: right-stick=pointer  R2/L2=hold button (tap=click, double-tap=double-click, hold+stick=drag)  R1/L1(grip)=right-click  left-stick=scroll  (Ctrl-C to stop)");
 
     let mut fwd = Forwarder::new(Config::default());
     let mut last = Instant::now();
@@ -493,7 +468,10 @@ pub fn run_forward() {
         // 2) map this frame and send (buffering state-critical commands
         //    while the session is paused)
         for c in fwd.step(ls.as_ref(), rs.as_ref(), now, dt) {
-            let critical = c.starts_with("click") || c.starts_with("key");
+            // state-critical: a dropped click loses input; a dropped key
+            // down/up or button down/up can STICK state in Mutter
+            let critical = c.starts_with("click") || c.starts_with("key")
+                || c.starts_with("button");
             if not_ready {
                 if critical {
                     if pending.len() >= pending_cap {
@@ -595,16 +573,19 @@ pub fn run_sim() {
     // frame so the scroll rate-limit (90 ms) does not mask the scroll step.
     let mut rs_pull = idle();
     rs_pull.axis[1].x = 0.8; // R2 pulled past click_on (0.55)
-    let mut rs_dip = idle();
-    rs_dip.axis[1].x = 0.42; // partial release: below double_dip (0.45), above click_off
+    let mut rs_shallow = idle();
+    rs_shallow.axis[1].x = 0.42; // quick tap's partial release: below click_off (0.45)
     let mut rs_released = idle();
-    rs_released.axis[1].x = 0.1; // below click_off (0.35) -> re-arms
+    rs_released.axis[1].x = 0.1; // fully released
     let mut rs_right = idle();
     rs_right.axis[0] = axis(1.0, 0.0); // stick full right
+    let mut rs_drag = idle();
+    rs_drag.axis[1].x = 0.8;             // trigger held down
+    rs_drag.axis[0] = axis(1.0, 0.0);    // stick deflected -> drag motions
     let mut rs_grip = idle();
     rs_grip.button_pressed = 1u64 << 2; // R1 grip press -> right-click
     let mut ls_pull = idle();
-    ls_pull.axis[1].x = 0.8; // L2 pulled -> click
+    ls_pull.axis[1].x = 0.8; // L2 pulled -> button down
     let mut ls_grip = idle();
     ls_grip.button_pressed = 1u64 << 2; // L1 grip press -> right-click
     let mut ls_down = idle();
@@ -614,15 +595,19 @@ pub fn run_sim() {
         ("idle", idle(), idle()),
         ("right-stick -> pointer", idle(), rs_right),
         ("stick centered -> stop", idle(), idle()),
-        ("R2 pulled -> click", idle(), rs_pull),
+        ("R2 pulled -> button down", idle(), rs_pull),
         ("R2 held -> no repeat", idle(), rs_pull),
-        ("R2 partial release -> double-tap armed", idle(), rs_dip),
-        ("R2 repulled -> 2nd click (double-click)", idle(), rs_pull),
-        ("R2 full release -> re-arm", idle(), rs_released),
-        ("R2 pulled again -> click", idle(), rs_pull),
+        ("R2 released -> button up (tap = click)", idle(), rs_released),
+        ("double-tap: R2 pulled", idle(), rs_pull),
+        ("double-tap: shallow release", idle(), rs_shallow),
+        ("double-tap: R2 repulled", idle(), rs_pull),
+        ("double-tap: released (app sees 2 clicks)", idle(), rs_released),
+        ("drag: R2 held + stick deflected", idle(), rs_drag),
+        ("drag: still held -> motions only", idle(), rs_drag),
+        ("drag: trigger released", idle(), rs_right),
         ("R1 grip -> right-click", idle(), rs_grip),
         ("grip held -> no repeat", idle(), rs_grip),
-        ("L2 pulled -> click", ls_pull, idle()),
+        ("L2 pulled -> button down", ls_pull, idle()),
         ("L1 grip -> right-click", ls_grip, idle()),
         ("left-stick -> scroll", ls_down, idle()),
     ];
@@ -691,114 +676,93 @@ mod tests {
     }
 
     #[test]
-    fn click_fires_once_per_pull_with_hysteresis() {
-        let mut f = Forwarder::new(Config::default());
-        let t = Instant::now();
-        let dt = Duration::from_millis(100);
-        let mut pulled = idle();
-        pulled.axis[1].x = 0.8; // > click_on (0.55)
-        let c1 = f.step(None, Some(&pulled), t, dt);
-        assert_eq!(c1, vec!["click left".to_string()], "first pull fires one click");
-        let c2 = f.step(None, Some(&pulled), t + dt, dt);
-        assert!(c2.is_empty(), "holding the trigger must not repeat the click");
-        let mut released = idle();
-        released.axis[1].x = 0.1; // < click_off (0.35) -> re-arm
-        let c3 = f.step(None, Some(&released), t + 2 * dt, dt);
-        assert!(c3.is_empty(), "release produces no command");
-        let c4 = f.step(None, Some(&pulled), t + 3 * dt, dt);
-        assert_eq!(c4, vec!["click left".to_string()], "second pull fires again");
-        let mut mid = idle();
-        mid.axis[1].x = 0.45; // between off and on: neither fires nor re-arms
-        let c5 = f.step(None, Some(&mid), t + 4 * dt, dt);
-        assert!(c5.is_empty(), "mid-band pull must not fire");
-    }
-
-    #[test]
-    fn double_tap_partial_release_fires_second_click() {
+    fn trigger_tap_is_button_down_then_up() {
         let mut f = Forwarder::new(Config::default());
         let t0 = Instant::now();
-        let dt = Duration::from_millis(50);
+        let dt = Duration::from_millis(10);
         let mut pulled = idle();
-        pulled.axis[1].x = 0.8;
-        let mut dip = idle();
-        dip.axis[1].x = 0.42; // below double_dip (0.45), above click_off (0.35)
+        pulled.axis[1].x = 0.8; // past click_on (0.55)
+        let mut released = idle(); // 0.0 < click_off (0.45)
 
         let c1 = f.step(None, Some(&pulled), t0, dt);
-        assert_eq!(c1, vec!["click left".to_string()], "first pull clicks");
-        let c2 = f.step(None, Some(&dip), t0 + dt, dt);
-        assert!(c2.is_empty(), "the dip itself must not fire");
-        let c3 = f.step(None, Some(&pulled), t0 + 2 * dt, dt);
-        assert_eq!(c3, vec!["click left".to_string()],
-                     "repull within the window = 2nd click (double-click)");
-        // a further quick tap continues the burst (triple-click support)
-        let c4 = f.step(None, Some(&dip), t0 + 3 * dt, dt);
-        assert!(c4.is_empty());
-        let c5 = f.step(None, Some(&pulled), t0 + 4 * dt, dt);
-        assert_eq!(c5, vec!["click left".to_string()], "3rd quick tap also clicks");
+        assert_eq!(c1, vec!["button down left".to_string()], "pull presses the button");
+        let c2 = f.step(None, Some(&pulled), t0 + dt, dt);
+        assert!(c2.is_empty(), "holding must not repeat");
+        let c3 = f.step(None, Some(&released), t0 + 2 * dt, dt);
+        assert_eq!(c3, vec!["button up left".to_string()], "release lets go");
+        let c4 = f.step(None, Some(&released), t0 + 3 * dt, dt);
+        assert!(c4.is_empty(), "released state is stable");
     }
 
     #[test]
-    fn double_tap_outside_window_ignored_until_full_release() {
+    fn trigger_hysteresis_band() {
         let mut f = Forwarder::new(Config::default());
         let t0 = Instant::now();
+        let dt = Duration::from_millis(10);
+        let mut mid = idle();
+        mid.axis[1].x = 0.50; // between click_off (0.45) and click_on (0.55)
+
+        // below click_on: nothing
+        let c = f.step(None, Some(&mid), t0, dt);
+        assert!(c.is_empty(), "below click_on must not press");
+
+        // press, then ease back into the band: stays pressed (above click_off)
         let mut pulled = idle();
         pulled.axis[1].x = 0.8;
-        let mut dip = idle();
-        dip.axis[1].x = 0.42;
+        f.step(None, Some(&pulled), t0 + dt, dt);
+        let c2 = f.step(None, Some(&mid), t0 + 2 * dt, dt);
+        assert!(c2.is_empty(), "easing into the band must not release");
 
-        f.step(None, Some(&pulled), t0, Duration::from_millis(50));
-        f.step(None, Some(&dip), t0 + Duration::from_millis(50), Duration::from_millis(50));
-        // repull 600 ms after the first click: outside the 400 ms window
-        let c = f.step(None, Some(&pulled), t0 + Duration::from_millis(600),
-                       Duration::from_millis(50));
-        assert!(c.is_empty(), "repull outside the double-tap window must not fire");
-        // full release re-arms; a fresh pull then clicks again
-        let mut rel = idle();
-        rel.axis[1].x = 0.1;
-        f.step(None, Some(&rel), t0 + Duration::from_millis(650), Duration::from_millis(50));
-        let c2 = f.step(None, Some(&pulled), t0 + Duration::from_millis(700),
-                        Duration::from_millis(50));
-        assert_eq!(c2, vec!["click left".to_string()],
-                     "after full release, a fresh pull clicks");
+        // below click_off: release
+        let mut low = idle();
+        low.axis[1].x = 0.40; // below click_off (0.45)
+        let c3 = f.step(None, Some(&low), t0 + 3 * dt, dt);
+        assert_eq!(c3, vec!["button up left".to_string()], "below click_off releases");
     }
 
     #[test]
-    fn double_tap_requires_dip_below_band() {
+    fn double_tap_produces_two_press_release_cycles() {
         let mut f = Forwarder::new(Config::default());
         let t0 = Instant::now();
         let dt = Duration::from_millis(50);
         let mut pulled = idle();
         pulled.axis[1].x = 0.8;
-        let mut hold = idle();
-        hold.axis[1].x = 0.50; // above double_dip (0.45): not a dip
+        let mut shallow = idle();
+        shallow.axis[1].x = 0.42; // below click_off (0.45): even a quick tap's
+                                  // partial release lets go
 
-        f.step(None, Some(&pulled), t0, dt);
-        let c = f.step(None, Some(&hold), t0 + dt, dt);
-        assert!(c.is_empty());
-        let c2 = f.step(None, Some(&pulled), t0 + 2 * dt, dt);
-        assert!(c2.is_empty(), "repull without dipping below double_dip must not fire");
+        // tap 1
+        let c1 = f.step(None, Some(&pulled), t0, dt);
+        assert_eq!(c1, vec!["button down left".to_string()]);
+        let c2 = f.step(None, Some(&shallow), t0 + dt, dt);
+        assert_eq!(c2, vec!["button up left".to_string()], "tap 1 release");
+        // tap 2 — the app's own double-click timer sees two cycles => double-click
+        let c3 = f.step(None, Some(&pulled), t0 + 2 * dt, dt);
+        assert_eq!(c3, vec!["button down left".to_string()]);
+        let c4 = f.step(None, Some(&idle()), t0 + 3 * dt, dt);
+        assert_eq!(c4, vec!["button up left".to_string()], "tap 2 release");
     }
 
     #[test]
-    fn double_tap_min_gap_defers_too_fast_retap() {
+    fn drag_is_button_down_motions_up() {
         let mut f = Forwarder::new(Config::default());
         let t0 = Instant::now();
-        let mut pulled = idle();
-        pulled.axis[1].x = 0.8;
-        let mut dip = idle();
-        dip.axis[1].x = 0.42;
-
-        f.step(None, Some(&pulled), t0, Duration::from_millis(10));
-        f.step(None, Some(&dip), t0 + Duration::from_millis(10), Duration::from_millis(10));
-        // repull 20 ms after the click: below click_min_gap (30 ms) -> deferred
-        let c = f.step(None, Some(&pulled), t0 + Duration::from_millis(20),
-                       Duration::from_millis(10));
-        assert!(c.is_empty(), "retrap inside the min gap must be deferred");
-        // still pulled at +40 ms: gap satisfied -> the deferred click fires
-        let c2 = f.step(None, Some(&pulled), t0 + Duration::from_millis(40),
-                        Duration::from_millis(10));
-        assert_eq!(c2, vec!["click left".to_string()],
-                     "deferred click fires once the gap elapses");
+        let dt = Duration::from_millis(10);
+        // trigger held AND stick deflected: button down + rel motions
+        let mut held = idle();
+        held.axis[1].x = 0.8;
+        held.axis[0] = axis(1.0, 0.0);
+        let c1 = f.step(None, Some(&held), t0, dt);
+        assert!(c1.contains(&"button down left".to_string()), "pull presses");
+        assert!(c1.iter().any(|c| c.starts_with("rel ")), "pointer moves while held");
+        // subsequent frames: motions only, no button churn
+        let c2 = f.step(None, Some(&held), t0 + dt, dt);
+        assert!(c2.iter().all(|c| c.starts_with("rel ")), "held drag = motions only");
+        // release the trigger while the stick stays deflected
+        let mut letgo = idle();
+        letgo.axis[0] = axis(1.0, 0.0);
+        let c3 = f.step(None, Some(&letgo), t0 + 2 * dt, dt);
+        assert!(c3.contains(&"button up left".to_string()), "release ends the drag");
     }
 
     #[test]
@@ -833,21 +797,17 @@ mod tests {
     }
 
     #[test]
-    fn left_trigger_clicks_with_double_tap() {
+    fn left_trigger_mirrors_right() {
         let mut f = Forwarder::new(Config::default());
         let t0 = Instant::now();
         let dt = Duration::from_millis(50);
         let mut pulled = idle();
         pulled.axis[1].x = 0.8; // L2 pulled past click_on
-        let mut dip = idle();
-        dip.axis[1].x = 0.42;   // partial release into the double-tap band
 
         let c1 = f.step(Some(&pulled), None, t0, dt);
-        assert_eq!(c1, vec!["click left".to_string()], "L2 pull clicks");
-        let c2 = f.step(Some(&dip), None, t0 + dt, dt);
-        assert!(c2.is_empty(), "the dip alone must not fire");
-        let c3 = f.step(Some(&pulled), None, t0 + 2 * dt, dt);
-        assert_eq!(c3, vec!["click left".to_string()], "L2 repull = 2nd click");
+        assert_eq!(c1, vec!["button down left".to_string()], "L2 pull presses");
+        let c2 = f.step(Some(&idle()), None, t0 + dt, dt);
+        assert_eq!(c2, vec!["button up left".to_string()], "L2 release lets go");
     }
 
     #[test]

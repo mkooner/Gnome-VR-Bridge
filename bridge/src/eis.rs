@@ -40,6 +40,7 @@ pub struct Stats {
     pub commands_total: u64,
     pub motions: u64,
     pub clicks: u64,
+    pub buttons: u64,
     pub scrolls: u64,
     pub keys: u64,
     pub typed_chars: u64,
@@ -460,6 +461,30 @@ impl EisSession {
             ei_device_frame(d, self.now());
         }
         self.stats.clicks += 1;
+        Ok(())
+    }
+
+    /// Press a pointer button and HOLD it (no release) — the drag primitive.
+    /// Pair with `button_up`; a client that dies while holding is cleaned up
+    /// by the per-client held-button tracking (R6-style) on disconnect.
+    pub fn button_down(&mut self, button: u32) -> Result<(), String> {
+        let d = self.any_pointer().ok_or("no pointer device")?;
+        unsafe {
+            ei_device_button_button(d, button, as_c_bool(true));
+            ei_device_frame(d, self.now());
+        }
+        self.stats.buttons += 1;
+        Ok(())
+    }
+
+    /// Release a previously held pointer button.
+    pub fn button_up(&mut self, button: u32) -> Result<(), String> {
+        let d = self.any_pointer().ok_or("no pointer device")?;
+        unsafe {
+            ei_device_button_button(d, button, as_c_bool(false));
+            ei_device_frame(d, self.now());
+        }
+        self.stats.buttons += 1;
         Ok(())
     }
 

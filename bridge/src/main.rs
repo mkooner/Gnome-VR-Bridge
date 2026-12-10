@@ -99,6 +99,22 @@ fn execute_command(session: &mut EisSession, server: &mut SocketServer,
                 Command::Abs(x, y) => session.move_abs(x, y),
                 Command::Rel(dx, dy) => session.move_rel(dx, dy),
                 Command::Click(btn) => session.click(btn),
+                Command::ButtonDown(btn) => {
+                    let r = session.button_down(btn);
+                    // R6: remember held buttons so a client that dies mid-drag
+                    // gets its button released on disconnect.
+                    if r.is_ok() {
+                        server.note_button(client_idx, btn, true);
+                    }
+                    r
+                }
+                Command::ButtonUp(btn) => {
+                    let r = session.button_up(btn);
+                    if r.is_ok() {
+                        server.note_button(client_idx, btn, false);
+                    }
+                    r
+                }
                 Command::Scroll(steps) => session.scroll(steps),
                 Command::Key(code, press) => {
                     let r = session.key(code, press);
@@ -141,16 +157,22 @@ fn execute_command(session: &mut EisSession, server: &mut SocketServer,
     }
 }
 
-/// Inject key-up for every key a client left held (R6 cleanup on disconnect).
-fn release_held_keys(session: &mut EisSession, held: Vec<u32>) {
-    if held.is_empty() {
+/// Inject up-events for everything a client left held (R6 cleanup on
+/// disconnect): stuck keys AND stuck buttons.
+fn release_held(session: &mut EisSession, keys: Vec<u32>, buttons: Vec<u32>) {
+    if keys.is_empty() && buttons.is_empty() {
         return;
     }
-    eprintln!("[bridge] client left {} key(s) held — releasing (t={}ms)",
-              held.len(), now_ms());
-    for code in held {
+    eprintln!("[bridge] client left {} key(s)/{} button(s) held — releasing (t={}ms)",
+              keys.len(), buttons.len(), now_ms());
+    for code in keys {
         if let Err(e) = session.key(code, false) {
             eprintln!("[bridge] held-key release failed (keycode {code}): {e}");
+        }
+    }
+    for btn in buttons {
+        if let Err(e) = session.button_up(btn) {
+            eprintln!("[bridge] held-button release failed (button 0x{:x}): {e}", btn);
         }
     }
 }
@@ -336,14 +358,14 @@ fn main() {
             if revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0 {
                 let lines = server.read_client(i);
                 if lines.len() == 1 && lines[0] == DISCONNECTED {
-                    let held = server.remove_client(i);
-                    release_held_keys(&mut session, held);
+                    let (keys, buttons) = server.remove_client(i);
+                    release_held(&mut session, keys, buttons);
                     continue;
                 }
                 for line in lines {
                     if line == DISCONNECTED {
-                        let held = server.remove_client(i);
-                        release_held_keys(&mut session, held);
+                        let (keys, buttons) = server.remove_client(i);
+                        release_held(&mut session, keys, buttons);
                         break;
                     }
                     let resp = execute_command(&mut session, &mut server, i, &line);

@@ -25,6 +25,9 @@
 #   6. stuck-key cleanup (R6): a one-shot client that presses a key and
 #      dies without key-up — the daemon must release the held key on
 #      client disconnect.
+#   7. drag delivery: held button + motions + release reaches the app in
+#      order (the window-drag event sequence; window movement itself is
+#      Mutter's native titlebar-drag response).
 #
 # Manual companion procedure (not automatable without window-position
 # tooling): Firefox — see docs/STEAMVR_INTEGRATION.md §7.
@@ -354,6 +357,61 @@ fi
 
 kill -USR1 "$kpid" 2>/dev/null; sleep 1
 kill -9 "$kpid" 2>/dev/null; wait "$kpid" 2>/dev/null
+echo
+
+echo "== Phase 7: drag delivery (held button + motion + release)"
+# Proves the drag primitive end-to-end: a held button with pointer motions in
+# between, then release — the exact event sequence a window drag produces.
+# (The window move itself is Mutter's native response to a titlebar drag;
+# this phase verifies the held-button + motion + release sequence reaches the
+# app in order, with exactly one press/release cycle.)
+dlog="$OUT/drag.log"
+rm -f "$dlog"
+python3 "$ROOT/tests/test-target.py" "$dlog" >/dev/null 2>&1 &
+drpid=$!; PIDS+=("$drpid"); sleep 3
+
+"$BRIDGE" abs 1536 864 >/dev/null; sleep 0.3
+# Hold the button on ONE persistent connection: per-command process spawns
+# add seconds of latency on a loaded machine, which would collapse the
+# "held" window (press+release landing ~1 ms apart). Motions go out while
+# the button is genuinely held.
+{
+	echo "button down left"; sleep 0.2
+	echo "rel 40 0"; sleep 0.05
+	echo "rel 40 0"; sleep 0.05
+	echo "rel 40 0"; sleep 0.05
+	echo "rel 40 0"; sleep 0.05
+	echo "rel 40 0"; sleep 0.3
+	echo "button up left"
+	echo "quit"
+} | "$BRIDGE" --interactive >/dev/null
+sleep 0.4
+
+kill -USR1 "$drpid" 2>/dev/null; sleep 1
+
+np="$(grep -c $'\tCLICK\t' "$dlog" 2>/dev/null)"; np="${np:-0}"
+nr="$(grep -c $'\tRELEASED\t' "$dlog" 2>/dev/null)"; nr="${nr:-0}"
+if [ "$np" -eq 1 ]; then
+	ok "drag: exactly one press delivered"
+else
+	bad "drag: exactly one press delivered" "got $np CLICK lines"
+fi
+if [ "$nr" -eq 1 ]; then
+	ok "drag: release delivered (no stuck button)"
+else
+	bad "drag: release delivered (no stuck button)" "got $nr RELEASED lines"
+fi
+# motions must fall BETWEEN press and release
+lc="$(grep -n $'\tCLICK\t' "$dlog" | head -1 | cut -d: -f1)"
+lr="$(grep -n $'\tRELEASED\t' "$dlog" | head -1 | cut -d: -f1)"
+if [ -n "$lc" ] && [ -n "$lr" ] && [ "$lc" -lt "$lr" ] \
+   && sed -n "$((lc+1)),$((lr-1))p" "$dlog" | grep -q $'\tMOTION\t'; then
+	ok "drag: pointer moved while button held (motions between press and release)"
+else
+	bad "drag: pointer moved while button held" "no MOTION between lines $lc..$lr"
+fi
+
+kill -9 "$drpid" 2>/dev/null; wait "$drpid" 2>/dev/null
 echo
 
 echo "=========================================="

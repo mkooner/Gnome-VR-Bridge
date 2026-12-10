@@ -127,6 +127,7 @@ anywhere (grep-verified).
 | **R6**: per-client held-key tracking; daemon injects key-up for every key a client left held on disconnect | `bridge/src/socket.rs`, `bridge/src/main.rs` | Matrix phase 6: one-shot client presses 'a' and dies → press + cleanup release both observed (same-ms) |
 | **R8**: `dropped_not_ready` counter + recovery summary; forwarder buffers click/key commands (600 ms TTL, FIFO, cap 16) and drops stale motion/scroll | `bridge/src/eis.rs`, `bridge/src/main.rs`, `forwarder/src/forward.rs` | Code review + build; recovery summary log path; forwarder unit tests 12/12 |
 | **Phase 7 diagnostics**: log timestamps + command sequence + client attribution; INFO device pause/resume; `last_abs` in status; `scripts/diagnose-input.sh` snapshot command; AT-SPI `focus` mode (best-effort) | `bridge/src/main.rs`, `bridge/src/eis.rs`, `scripts/diagnose-input.sh`, `tests/atspi-dump.py` | Snapshot script verified against the live daemon |
+| **Drag support + faithful trigger semantics** (audit R5 resolved): `button down/up` protocol commands; triggers forward a *held button* (tap=click, double-tap=double-click via the app's own timer, hold+stick=drag); per-client held-button cleanup on disconnect | `bridge/src/protocol.rs`, `bridge/src/eis.rs`, `bridge/src/socket.rs`, `bridge/src/main.rs`, `forwarder/src/forward.rs` | 15/15 unit tests; matrix phase 7 (press → motions → release in order, one cycle) |
 
 ## 6. Required GNOME Shell / service changes
 
@@ -213,8 +214,11 @@ stuck keys in any run; soak pending.
 - **Single shared cursor** (by design): VR + physical mouse contend; last
   motion wins. Mitigation: none needed while both sources are used
   deliberately; diagnostics (§7) will make contention observable.
-- **No drag**: protocol has atomic click only (no button down/up) — VR users
-  cannot drag windows or select-by-hold yet.
+- **Drag**: resolved — `button down/up` primitives + held-button trigger
+  semantics (hold trigger + stick = drag). The window move itself is
+  Mutter's native titlebar-drag response; pending live confirmation
+  (Test-10 step 5). Text selection by hold-drag works through the same
+  primitive.
 - **ASCII-only `type`**: Mutter's EIS seat has no TEXT capability.
 - **Drops during session pauses** (R8) — mitigated: click/key commands are
   buffered by the forwarder (600 ms TTL, FIFO) and every drop is counted

@@ -26,6 +26,9 @@ struct Client {
     /// disconnect the daemon injects key-up for each, so a crashed or
     /// Ctrl-C'd client cannot leave a key stuck down in Mutter).
     held_keys: HashSet<u32>,
+    /// Pointer buttons this client pressed but never released (same cleanup
+    /// rationale as held_keys — a dangling `button down` would stick).
+    held_buttons: HashSet<u32>,
 }
 
 pub struct SocketServer {
@@ -98,6 +101,7 @@ impl SocketServer {
                         read_buf: Vec::with_capacity(1024),
                         write_buf: Vec::new(),
                         held_keys: HashSet::new(),
+                        held_buttons: HashSet::new(),
                     });
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
@@ -212,15 +216,30 @@ impl SocketServer {
         }
     }
 
-    /// Remove client `idx` and return the keycodes it left held, so the
-    /// caller can inject the matching key-up events (R6).
-    pub fn remove_client(&mut self, idx: usize) -> Vec<u32> {
+    /// Record a pointer-button state change for client `idx` (same cleanup
+    /// rationale as note_key — a dangling `button down` would stick).
+    pub fn note_button(&mut self, idx: usize, button: u32, press: bool) {
+        if let Some(c) = self.clients.get_mut(idx) {
+            if press {
+                c.held_buttons.insert(button);
+            } else {
+                c.held_buttons.remove(&button);
+            }
+        }
+    }
+
+    /// Remove client `idx` and return the keys and buttons it left held, so
+    /// the caller can inject the matching up events (R6).
+    pub fn remove_client(&mut self, idx: usize) -> (Vec<u32>, Vec<u32>) {
         if idx < self.clients.len() {
             let c = self.clients.remove(idx);
             eprintln!("[bridge][sock] client {} disconnected", c.id);
-            c.held_keys.into_iter().collect()
+            (
+                c.held_keys.into_iter().collect(),
+                c.held_buttons.into_iter().collect(),
+            )
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         }
     }
 }

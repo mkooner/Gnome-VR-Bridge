@@ -122,7 +122,15 @@ class Target:
                 self.log("DOUBLE_CLICK", f"x={int(x)} y={int(y)} button={btn} npress={n_press}")
             self.update_label()
 
+        def on_released(gesture, n_press, x, y):
+            # fires when the button comes back up — a held-button sequence
+            # (drag) shows as CLICK ... (motions) ... RELEASED
+            button = gesture.get_current_button()
+            btn = {1: "left", 2: "middle", 3: "right"}.get(button, f"btn{button}")
+            self.log("RELEASED", f"x={int(x)} y={int(y)} button={btn} npress={n_press}")
+
         click.connect("pressed", on_pressed)
+        click.connect("released", on_released)
         evb.add_controller(click)
 
         # window-level key capture (CAPTURE phase sees keys before the entry)

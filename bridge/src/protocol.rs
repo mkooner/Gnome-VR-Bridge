@@ -4,6 +4,7 @@
 //   abs <x> <y>            absolute pointer move
 //   rel <dx> <dy>          relative pointer move
 //   click [btn]            button click (left|right|middle|side|extra|0xNNN)
+//   button down|up [btn]   hold/release a pointer button (drag primitive)
 //   scroll <steps>         wheel scroll (positive = down)
 //   key <code> down|up     raw evdev keycode
 //   mod <name> down|up     modifier (shift|ctrl|alt|super)
@@ -22,6 +23,8 @@ pub enum Command {
     Abs(f64, f64),
     Rel(f64, f64),
     Click(u32),
+    ButtonDown(u32),
+    ButtonUp(u32),
     Scroll(i32),
     Key(u32, bool),
     Mod(String, bool),
@@ -57,6 +60,13 @@ pub fn parse_line(line: &str) -> Result<Command, String> {
                 keycode::parse_button(rest[0]).ok_or_else(|| "bad button".to_string())?
             };
             Ok(Command::Click(btn))
+        }
+        "button" => {
+            need(&rest, 2)?;
+            let press = parse_press(rest[0])?;
+            let btn = keycode::parse_button(rest[1])
+                .ok_or_else(|| "bad button".to_string())?;
+            Ok(if press { Command::ButtonDown(btn) } else { Command::ButtonUp(btn) })
         }
         "scroll" => {
             need(&rest, 1)?;
