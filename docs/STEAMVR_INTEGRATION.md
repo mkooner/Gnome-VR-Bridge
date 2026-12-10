@@ -158,7 +158,7 @@ with synthesized Shift (non-ASCII unmapped).
 The injection side was verified across application types at the effect level
 (apps' own event logs / clipboard / widget state — not injection-success
 assumptions). Repeatable procedure: `tests/run-app-matrix-test.sh`
-(phases 1–3); focus-transfer is the manual procedure below.
+(phases 1–4, including click-to-activate/focus-transfer).
 
 | Verified | Target | Method |
 |---|---|---|
@@ -168,14 +168,26 @@ assumptions). Repeatable procedure: `tests/run-app-matrix-test.sh`
 | Full XWayland chain | gedit `GDK_BACKEND=x11` | window proven via `_NET_CLIENT_LIST`; clipboard round-trip |
 | Shortcut routing + typing | Firefox (native Wayland) | `ctrl+l` → type → clipboard round-trip |
 | Scroll delivery, both directions | gedit + 200-line doc | AT-SPI scrollbar value 0 → max → back |
+| **Click-to-activate / focus transfer** | two overlapping test-target windows | **phase 4**: click the *unfocused* window → it activates, all keys reach it, the previously focused window gets nothing; switch back re-discovers T2 after the WM raises T1 |
 | Concurrent physical + virtual input | uinput-sim + bridge | 13/13 checks, 60/60 soak (docs/TESTING.md) |
 
-**Focus/activation (manual procedure):** open two windows, click the
-*unfocused* one with `bridge-send.py abs <point> && click`, then type —
-all keys must arrive in the clicked window and none in the previously
-focused one. Verified 2026-12-09 with two overlapping test-target windows:
-clicked window activated, keyboard focus transferred, previous window
-received zero events; no forced activation.
+**Focus/activation (automated — phase 4):** the matrix opens two overlapping
+windows, behaviorally maps which window is topmost where (ENTER/LEAVE logs),
+then clicks the *unfocused* one and types: all keys must arrive in the
+clicked window and none in the previously focused one, then switch back.
+Verified 2026-12-09 (and re-verified after fixing the test's own geometry
+assumption): clicking an unfocused window **activates it and transfers
+keyboard focus** (Mutter `focus-mode=click`); input follows the click rather
+than continuing to flow only to the previously focused app; no forced
+activation or focus stealing beyond normal click-to-focus.
+
+**Note on window raise:** activating a window by clicking also *raises* it
+(normal WM behavior), so a click point that was over the other window may
+now be over the raised one. Phase 4 therefore **re-discovers** T2's location
+after activating T1 (only T2's geometrically-exclusive strips remain
+T2-topmost) before switching back — a stale overlap point would otherwise
+hit the raised window again. This is expected Mutter behavior, not a bridge
+defect.
 
 Caveats learned: AT-SPI window *positions* report 0,0 on this GNOME (sizes
 are fine) — use behavioral probing for geometry; windows briefly sit at a

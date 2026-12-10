@@ -14,10 +14,14 @@
 #   3. gedit scroll delivery: AT-SPI scrollbar value before/after injected
 #      scroll (skipped if a gedit is already running — gedit is
 #      single-instance and the test must not touch the user's window)
+#   4. click-to-activate / focus transfer: two overlapping windows; an EIS
+#      click on the UNFOCUSED window must activate it and move keyboard
+#      focus there (Mutter focus-mode=click), with the previously focused
+#      window receiving nothing. Geometry is discovered behaviorally from
+#      the targets' ENTER/LEAVE/MOTION logs.
 #
-# Manual companion procedures (not automatable without window-position
-# tooling): click-to-activate/focus-transfer and Firefox — see
-# docs/STEAMVR_INTEGRATION.md §7.
+# Manual companion procedure (not automatable without window-position
+# tooling): Firefox — see docs/STEAMVR_INTEGRATION.md §7.
 #
 # Assumptions (this reference machine, 3072x1728 logical):
 #   - test-target (2400x1600) covers the screen center wherever GNOME places
@@ -154,6 +158,116 @@ else
 	kill -9 "$gpid" 2>/dev/null
 	wait "$gpid" 2>/dev/null
 fi
+echo
+
+echo "== Phase 4: click-to-activate / focus transfer (two windows)"
+# Proves the audit-critical property: an EIS click on an UNFOCUSED window
+# activates it and transfers keyboard focus there (Mutter focus-mode=click),
+# instead of input continuing to flow only to the previously focused app.
+# Two overlapping test-target windows; geometry is discovered behaviorally
+# from the targets' own ENTER/LEAVE/MOTION logs (AT-SPI positions are
+# unreliable on this GNOME — see docs/STEAMVR_INTEGRATION.md §7).
+f1log="$OUT/focus1.log"; f2log="$OUT/focus2.log"
+rm -f "$f1log" "$f2log"
+python3 "$ROOT/tests/test-target.py" "$f1log" >/dev/null 2>&1 &
+fp1=$!; PIDS+=("$fp1"); sleep 2.5
+python3 "$ROOT/tests/test-target.py" "$f2log" >/dev/null 2>&1 &
+fp2=$!; PIDS+=("$fp2"); sleep 2.5
+# T2 launched last => topmost and keyboard-focused.
+
+lc() { local n; n=$(wc -l < "$1" 2>/dev/null); echo "${n:-0}"; }
+kc() { local n; n=$(grep -c 'KEY_RELEASE' "$1" 2>/dev/null); echo "${n:-0}"; }
+
+# discover_points <t1var> <t2var>: scan candidate positions and record, in
+# <t1var>/<t2var>, the first position where T1 / T2 respectively is the
+# TOPMOST window (that window logs a fresh ENTER/MOTION there; the other
+# logs LEAVE or nothing). Positions are "x y" or empty. Discovery only moves
+# the pointer (never clicks), so window focus/stack is unchanged by a scan.
+#
+# NOTE: "topmost here" is z-order-dependent. After a click activates+raises a
+# window, the overlap belongs to the raised window, so a position that was
+# T2-topmost may become T1-topmost. Callers that change the stack must
+# re-discover before clicking again.
+discover_points() {
+	local pt n1 n2 fresh1 fresh2 t1="" t2=""
+	for pt in "1536 100" "1536 110" "1536 120" "350 300" "360 800" "370 1200" "345 1500" \
+	          "2750 300" "2760 800" "2770 1200" "800 1700" "1536 1710" "2200 1715"; do
+		set -- $pt
+		n1=$(lc "$f1log"); n2=$(lc "$f2log")
+		"$BRIDGE" abs "$1" "$2" >/dev/null; sleep 0.5
+		fresh1=""; fresh2=""
+		[ "$(lc "$f1log")" -gt "$n1" ] && fresh1=$(tail -1 "$f1log" | awk '{print $2}')
+		[ "$(lc "$f2log")" -gt "$n2" ] && fresh2=$(tail -1 "$f2log" | awk '{print $2}')
+		if { [ "$fresh1" = ENTER ] || [ "$fresh1" = MOTION ]; } && [ "$fresh2" != ENTER ] && [ "$fresh2" != MOTION ]; then
+			[ -z "$t1" ] && t1="$1 $2"
+		elif { [ "$fresh2" = ENTER ] || [ "$fresh2" = MOTION ]; } && [ "$fresh1" != ENTER ] && [ "$fresh1" != MOTION ]; then
+			[ -z "$t2" ] && t2="$1 $2"
+		fi
+	done
+	echo "$t1|$t2"
+}
+
+transfer_step() { # label x y text grow-log quiet-log
+	local label="$1" x="$2" y="$3" text="$4" grow="$5" quiet="$6"
+	local kg kq kg2 kq2
+	kg=$(kc "$grow"); kq=$(kc "$quiet")
+	"$BRIDGE" abs "$x" "$y" >/dev/null; sleep 0.3
+	"$BRIDGE" click >/dev/null;        sleep 0.3
+	"$BRIDGE" type "$text" >/dev/null; sleep 0.5
+	kg2=$(kc "$grow"); kq2=$(kc "$quiet")
+	if [ "$kg2" -gt "$kg" ]; then
+		ok "focus transfer $label: '$text' reached the clicked window (+$((kg2-kg)) keys)"
+	else
+		bad "focus transfer $label: '$text' reached the clicked window" "no new keys"
+	fi
+	if [ "$kq2" -eq "$kq" ]; then
+		ok "focus transfer $label: other window received nothing"
+	else
+		bad "focus transfer $label: other window received nothing" "+$((kq2-kq)) leaked keys"
+	fi
+}
+
+result=$(discover_points)
+t1pt="${result%%|*}"
+t2pt="${result##*|}"
+if [ -z "$t1pt" ] || [ -z "$t2pt" ]; then
+	skip "focus transfer" "no non-overlapping region found (t1pt=[$t1pt] t2pt=[$t2pt]) — window placement unexpected; run the manual procedure in docs/STEAMVR_INTEGRATION.md §7"
+else
+	echo "  initial: T1-topmost ($t1pt)   T2-topmost ($t2pt)"
+
+	# Baseline: the topmost window (T2, launched last) owns keyboard focus.
+	transfer_step "baseline(top)" $t2pt BASELINE "$f2log" "$f1log"
+	# THE AUDIT: click the UNFOCUSED window (T1) — activation + input must
+	# follow the click, and the previously focused window must get nothing.
+	transfer_step "to-unfocused"  $t1pt TO-ONE   "$f1log" "$f2log"
+
+	# T1 is now activated (and raised by the WM). Re-discover where T2 is
+	# topmost NOW: in the overlap T1 is on top, so only T2's exclusive strips
+	# qualify. Clicking a stale overlap point would hit T1 again.
+	result=$(discover_points)
+	t2pt2="${result##*|}"
+	if [ -n "$t2pt2" ]; then
+		echo "  after T1 raised: T2-topmost re-discovered ($t2pt2)"
+		transfer_step "switch-back" $t2pt2 TO-TWO "$f2log" "$f1log"
+	else
+		skip "focus transfer switch-back" "no T2-topmost point after T1 raised (T2 fully covered?)"
+	fi
+
+	kill -USR1 "$fp1" 2>/dev/null; kill -USR1 "$fp2" 2>/dev/null; sleep 1.2
+	grep -q "ENTRY_TEXT.*TO-ONE" "$f1log" && ok "focus transfer: T1 entry text exact" \
+		|| bad "focus transfer: T1 entry text exact" "TO-ONE missing"
+	grep -q "ENTRY_TEXT.*TO-TWO" "$f2log" && ok "focus transfer: T2 entry text exact" \
+		|| bad "focus transfer: T2 entry text exact" "TO-TWO missing"
+
+	for lg in "$f1log" "$f2log"; do
+		np=$(grep -c '	KEY	' "$lg"); nr=$(kc "$lg")
+		[ "$np" -eq "$nr" ] && ok "focus transfer: no stuck keys ($(basename "$lg"))" \
+			|| bad "focus transfer: no stuck keys ($(basename "$lg"))" "$np presses vs $nr releases"
+	done
+fi
+
+kill -9 "$fp1" "$fp2" 2>/dev/null
+wait "$fp1" "$fp2" 2>/dev/null
 echo
 
 echo "=========================================="

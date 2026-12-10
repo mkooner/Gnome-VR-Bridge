@@ -8,8 +8,9 @@ switching, no compositor patches, nothing system-wide.
 **Status:** Phases 1–7 code-complete. Simultaneous input **proven** on
 Mutter 51.2 (13/13 automated checks against the production daemon, 10/10
 D-Bus checks, 30-min soak). EIS delivery across application types
-**proven** (15/15: native Wayland, XWayland, scroll —
-`tests/run-app-matrix-test.sh`). The VR-controller forwarder
+**proven** (25/25: native Wayland, XWayland, scroll, and
+click-to-activate/focus-transfer — `tests/run-app-matrix-test.sh`). The
+VR-controller forwarder
 (`forwarder/vr-forward`) is in development: input surface mapped
 ([docs/PSVR2_INPUT_SURFACE.md](docs/PSVR2_INPUT_SURFACE.md)), probe phase
 done, forward mode next. The live VR-session checklist is in
@@ -115,7 +116,7 @@ OpenVR, legacy vs action view, mapping proposal) is documented in
 | Suite | Result |
 |---|---|
 | Simultaneous input vs production daemon (`run-simultaneous-test.sh`) | **13/13 PASS** |
-| EIS delivery matrix (`run-app-matrix-test.sh`: native Wayland, XWayland, scroll) | **15/15 PASS** |
+| EIS delivery matrix (`run-app-matrix-test.sh`: native Wayland, XWayland, scroll, click-to-activate/focus-transfer) | **25/25 PASS** |
 | D-Bus service (`tests/dbus-test.py`) | **10/10 PASS** (incl. live Reconnect) |
 | 30-min soak (`scripts/soak-test.sh`) | see docs/TESTING.md §6 |
 | PipeWire/portal diagnostics (`scripts/diagnose-pipewire.sh`) | 11 OK / 3 benign WARN / 0 FAIL |
