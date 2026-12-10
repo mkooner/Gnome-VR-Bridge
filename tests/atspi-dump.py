@@ -67,14 +67,18 @@ def walk(acc, depth=0):
 
 
 def read_text(acc):
+    # NOTE: the deprecated Atspi.Accessible.get_text/get_editable_text methods
+    # changed signature in this AT-SPI version ("takes exactly 1 argument");
+    # the interface-function forms below are the working ones (verified
+    # 2026-12-10 against gedit's document text).
     try:
-        t = acc.get_text(0, -1)
+        t = Atspi.Text.get_text(acc, 0, -1)
         if t:
             return t
     except Exception:
         pass
     try:
-        return acc.get_editable_text(0, 200000)
+        return Atspi.EditableText.get_editable_text(acc, 0, 200000)
     except Exception:
         return None
 

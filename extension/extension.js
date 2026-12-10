@@ -84,6 +84,63 @@ const PropsXML = `<node>
 
 const ServiceProxy = Gio.DBusProxy.makeProxyWrapper(ServiceXML);
 const PropsProxy = Gio.DBusProxy.makeProxyWrapper(PropsXML);
+
+// ---- shell-side diagnostics ------------------------------------------------
+// This extension is the ONLY component that can see the shell's focus and
+// pointer state (the daemon has no shell access; Mutter exposes no public
+// D-Bus for either). They are published as a separate session-bus service so
+// external tools/tests can verify WHAT has focus and WHERE the pointer is —
+// the evidence channel for click-to-activate / focus-transfer tests against
+// any user-launched app. Shell-API usage (global.display / global.get_pointer)
+// is the documented, unavoidable extension-side dependency for this.
+const DIAG_BUS_NAME = 'io.github.gnomevrbridge.Shell';
+const DIAG_OBJ_PATH = '/io/github/gnomevrbridge/Shell';
+const DIAG_XML = `<node>
+  <interface name="io.github.gnomevrbridge.ShellDiagnostics">
+    <method name="GetFocusedWindow">
+      <arg type="s" name="title" direction="out"/>
+      <arg type="s" name="wmClass" direction="out"/>
+    </method>
+    <method name="GetPointerPosition">
+      <arg type="d" name="x" direction="out"/>
+      <arg type="d" name="y" direction="out"/>
+    </method>
+  </interface>
+</node>`;
+const DIAG_IFACE_INFO = Gio.DBusNodeInfo.new_for_xml(DIAG_XML).interfaces[0];
+
+// register_object_with_closures2 hands every method to one closure with the
+// GDBusMethodInvocation as the LAST argument (verified against this GJS).
+function diagMethod(...args) {
+    const invocation = args[args.length - 1];
+    const name = args.find(a => typeof a === 'string' &&
+        (a === 'GetFocusedWindow' || a === 'GetPointerPosition'));
+    if (name === 'GetFocusedWindow') {
+        let title = '', wmClass = '';
+        try {
+            const w = global.display.get_focus_window();
+            if (w) {
+                title = w.get_title() || '';
+                wmClass = w.get_wm_class() || '';
+            }
+        } catch (e) {
+            title = `error: ${e.message}`;
+        }
+        invocation.return_value(new GLib.Variant('(ss)', [title, wmClass]));
+    } else if (name === 'GetPointerPosition') {
+        let x = -1, y = -1;
+        try {
+            const [px, py] = global.get_pointer();
+            x = px; y = py;
+        } catch (e) {
+            // leave -1: callers can detect "unavailable"
+        }
+        invocation.return_value(new GLib.Variant('(dd)', [x, y]));
+    } else {
+        invocation.return_error_literal(Gio.DBusError,
+            Gio.DBusError.UNKNOWN_METHOD, 'unknown method');
+    }
+}
 const BridgeIndicator = GObject.registerClass({
     GTypeName: 'GnomeVrBridgeIndicator',
 }, class BridgeIndicator extends PanelMenu.Button {
@@ -119,6 +176,7 @@ const BridgeIndicator = GObject.registerClass({
 
         this._buildMenu();
         this._connectProxies();
+        this._startDiagnostics();
     }
 
     // ---- menu ----
@@ -473,9 +531,52 @@ const BridgeIndicator = GObject.registerClass({
 
     // ---- lifecycle ----
 
+    // ---- shell diagnostics D-Bus service ----
+
+    _startDiagnostics() {
+        this._diagNameId = 0;
+        this._diagConn = null;
+        this._diagRegId = 0;
+        try {
+            this._diagNameId = Gio.bus_own_name(Gio.BusType.SESSION, DIAG_BUS_NAME,
+                Gio.BusNameOwnerFlags.ALLOW_REPLACEMENT | Gio.BusNameOwnerFlags.REPLACE,
+                (connection, name) => {
+                    if (!this._alive)
+                        return;
+                    this._diagConn = connection;
+                    try {
+                        this._diagRegId = connection.register_object_with_closures2(
+                            DIAG_OBJ_PATH, DIAG_IFACE_INFO, diagMethod, null, null);
+                    } catch (e) {
+                        global.logError(`gnome-vr-bridge: diagnostics register failed: ${e.message}`);
+                    }
+                },
+                null, null);
+        } catch (e) {
+            global.logError(`gnome-vr-bridge: diagnostics own_name failed: ${e.message}`);
+        }
+    }
+
+    _stopDiagnostics() {
+        if (this._diagConn && this._diagRegId) {
+            try {
+                this._diagConn.unregister_object(this._diagRegId);
+            } catch (e) {
+                // already gone — fine
+            }
+            this._diagRegId = 0;
+        }
+        if (this._diagNameId) {
+            Gio.bus_unown_name(this._diagNameId);
+            this._diagNameId = 0;
+        }
+        this._diagConn = null;
+    }
+
     shutdown() {
         this._shuttingDown = true;
         this._alive = false;
+        this._stopDiagnostics();
         if (this._pollSource) {
             GLib.source_remove(this._pollSource);
             this._pollSource = 0;
