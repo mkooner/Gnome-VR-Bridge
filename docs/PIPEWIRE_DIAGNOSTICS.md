@@ -149,6 +149,31 @@ each method; the real result arrives via `Request::Response` on that path —
 and *stale* Response signals from earlier requests can arrive at any time, so
 clients must correlate by path (the probe does).
 
+## Capture alternatives considered: can desktop-in-VR work without PipeWire? (researched 2026-12-09)
+
+Question: is PipeWire avoidable for the SteamVR/WayVR desktop view? Short answer
+on GNOME Wayland: **no — it is structural, not a tool limitation.**
+
+| Route | PipeWire? | Works on this GNOME system? | Verdict |
+|---|---|---|---|
+| Steam desktop capture, PipeWire backend (`CDesktopCapturePipeWire`, needs `--pipewire`) | yes | ✅ (verified end-to-end) | the only working route |
+| Steam desktop capture, X11 backend (`CDesktopCaptureX` — both class names confirmed in `steamui.so`) | no | ❌ needs an X11 session; `/usr/share/xsessions/` is empty (GNOME 51 removed X11 sessions). Under Wayland, XWayland exposes only X11 *client windows*, never the desktop | unavailable |
+| WayVR `ScreenCopy`/`wlr-screencopy` (no portal popup) | no | ❌ Mutter does not implement `zwlr_screencopy_manager_v1` (wlroots-only: Hyprland/Sway/Niri/River) | unavailable on GNOME |
+| WayVR `pw_fallback` / PipeWire-CPU | yes (software path) | ✅ if GPU path misbehaves | still PipeWire |
+| WayVR X11 SHM | no | ❌ X11 session only | unavailable |
+| Switch compositor to Hyprland (installed on this machine) | no (ScreenCopy works there) | ⚠️ breaks this project: `xdg-desktop-portal-hyprland` implements ScreenCast/Screenshot/InputCapture but **not RemoteDesktop** (verified in binary) → the bridge's liboeffis/EIS injection cannot run there | rejected |
+| Mutter private `org.gnome.Shell.Screencast` API | yes (and allowlist-restricted to GNOME's own apps) | ❌ for third parties | n/a |
+
+Why it is structural: Wayland's security model makes the compositor the only
+source of screen frames; the XDG ScreenCast portal is the only sanctioned
+interface for third parties, and it delivers via PipeWire. There is no
+non-PipeWire frame path to a GNOME desktop.
+
+Related known issue (WayVR release notes): SteamVR 2.14.x forcibly unlinked
+WayVR's PipeWire capture nodes ("PipeWire screen capture will not work under
+SteamVR 2.14.x"). Not applicable to the installed SteamVR 2.19.6, but the
+first place to look if WayVR screens go black/frozen under SteamVR.
+
 ## Failure-mode quick reference
 
 | Symptom | Likely cause | Fix |
