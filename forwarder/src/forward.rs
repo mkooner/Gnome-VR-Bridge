@@ -20,6 +20,8 @@
 //! knobs. `run_sim` exercises this same mapping against the live bridge using
 //! synthetic states, so the pipeline can be tested without a VR session.
 
+mod actions;
+
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
@@ -454,6 +456,29 @@ pub fn run_forward() {
     println!("[forward] mapping: right-stick=pointer  R2/L2=hold button (tap=click, double-tap=double-click, hold+stick=drag)  R1/L1(grip)=right-click  left-stick=scroll  (Ctrl-C to stop)");
     println!("[study] event + 5 Hz pose logging active — data lands in the journal: grep '\\[study\\]'");
 
+    // Input read path: the action API (IVRInput). The legacy
+    // GetControllerState path is deprecated and never returned state on
+    // this driver — a full 2026-12-10 session with both controllers
+    // tracked produced zero state and zero button events, while
+    // SteamVR's dashboard read the same inputs fine through the action
+    // system. SetActionManifestPath must precede the first PollNextEvent,
+    // so registration happens here, before the loop. On failure: fall
+    // back to the legacy path (other drivers may still populate it).
+    let mut action_reader = match actions::ActionReader::new(&ctx) {
+        Ok(r) => {
+            println!("[forward] input source: action API (manifest registered; bindings: playstation_vr2_sense)");
+            Some(r)
+        }
+        Err(e) => {
+            eprintln!("[forward] action API unavailable ({e}) — legacy controller_state fallback");
+            None
+        }
+    };
+    let mut action_none_streak = 0u32;
+    let mut warned_action_none = false;
+    let mut first_sample_logged = false;
+    let mut input_confirmed = false;
+
     let mut fwd = Forwarder::new(Config::default());
     let mut last = Instant::now();
     let mut last_beat = Instant::now();
@@ -479,8 +504,25 @@ pub fn run_forward() {
         let now = Instant::now();
         let dt = now - last;
         last = now;
-        let ls = left.and_then(|i| sys.controller_state(i));
-        let rs = right.and_then(|i| sys.controller_state(i));
+
+        // Input this frame: the action API when available (packed into the
+        // legacy ControllerState slots), the legacy state otherwise — and
+        // the legacy state as a per-frame fallback when a single action
+        // read comes back empty.
+        let mut action_sample: Option<actions::ActionSample> = None;
+        if let Some(ar) = action_reader.as_mut() {
+            action_sample = ar.read();
+        }
+        let (ls, rs) = match &action_sample {
+            Some(s) => (
+                Some(actions::to_legacy_state(false, s)),
+                Some(actions::to_legacy_state(true, s)),
+            ),
+            None => (
+                left.and_then(|i| sys.controller_state(i)),
+                right.and_then(|i| sys.controller_state(i)),
+            ),
+        };
 
         // ---- study logging (laser-mode research; observational only) ----
         while let Some(ev) = sys.poll_next_event() {
@@ -496,6 +538,37 @@ pub fn run_forward() {
                        legacy view may not be populated. Check `vr-forward probe`; \
                        continuing to try...");
             warned_no_state = true;
+        }
+
+        // Action-path diagnostics (journal): the first sample proves the
+        // plumbing; a persistent None means the bindings did not apply.
+        if action_reader.is_some() {
+            match &action_sample {
+                Some(s) => {
+                    action_none_streak = 0;
+                    if !first_sample_logged {
+                        println!("[forward] action API live — first sample: trig=({:.2},{:.2}) \
+                                  ptr=({:.2},{:.2}) scr=({:.2},{:.2}) click={}/{}",
+                                 s.trigger_r, s.trigger_l, s.pointer.x, s.pointer.y,
+                                 s.scroll.x, s.scroll.y, s.click_r, s.click_l);
+                        first_sample_logged = true;
+                    }
+                    if !input_confirmed && actions::sample_active(s) {
+                        println!("[forward] INPUT CONFIRMED — physical controller input is \
+                                  flowing through the action API");
+                        input_confirmed = true;
+                    }
+                }
+                None => {
+                    action_none_streak += 1;
+                    if action_none_streak >= 50 && !warned_action_none {
+                        eprintln!("[forward] WARNING: action read() returned no data for ~5 s — \
+                                   the manifest/binding may not have loaded (check the SteamVR \
+                                   log for 'Workshop' binding loads for this app)");
+                        warned_action_none = true;
+                    }
+                }
+            }
         }
 
         // 1) drain the pending queue first (FIFO; stop at the first still-
@@ -576,11 +649,22 @@ pub fn run_forward() {
         }
 
         if last_beat.elapsed() >= Duration::from_secs(5) {
-            let lp = ls.map(|s| s.packet_num).unwrap_or(0);
-            let rp = rs.map(|s| s.packet_num).unwrap_or(0);
-            println!("[forward] {:>4}s cmds={ncmd} packets L={lp} R={rp} \
-                      pending={} suppressed={suppressed}",
-                     last_beat.elapsed().as_secs(), pending.len());
+            match &action_sample {
+                Some(s) => println!(
+                    "[forward] {:>4}s cmds={ncmd} src=actions \
+                     trig=({:.2},{:.2}) ptr=({:.2},{:.2}) scr=({:.2},{:.2}) \
+                     click={}/{} pending={} suppressed={}",
+                    last_beat.elapsed().as_secs(), s.trigger_r, s.trigger_l,
+                    s.pointer.x, s.pointer.y, s.scroll.x, s.scroll.y,
+                    s.click_r, s.click_l, pending.len(), suppressed),
+                None => {
+                    let lp = ls.map(|s| s.packet_num).unwrap_or(0);
+                    let rp = rs.map(|s| s.packet_num).unwrap_or(0);
+                    println!("[forward] {:>4}s cmds={ncmd} packets L={lp} R={rp} \
+                              pending={} suppressed={suppressed}",
+                             last_beat.elapsed().as_secs(), pending.len());
+                }
+            }
             last_beat = Instant::now();
         }
         std::thread::sleep(Duration::from_millis(10));

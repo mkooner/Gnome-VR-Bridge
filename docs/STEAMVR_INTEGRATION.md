@@ -61,7 +61,7 @@ no mode switching, same focus) — proven 13/13 concurrent + 60/60 soak
 |---|---|---|
 | Physical mouse | direct to Mutter | ✅ always works |
 | Physical keyboard | direct to Mutter | ✅ always works |
-| VR controller pointer/click | Sense controllers → SteamVR → **vr-forward** → bridge socket → EIS | 🔧 forward mode implemented (unit 12/12 + `sim` pipeline-verified incl. trigger double-tap → double-click); input surface mapped (docs/PSVR2_INPUT_SURFACE.md); live session validation pending (§5) |
+| VR controller pointer/click | Sense controllers → SteamVR → **vr-forward** → bridge socket → EIS | 🔧 forward mode implemented; **input read via the action API** (IVRInput + auto-registered manifest/bindings on the driver's native paths — the legacy `GetControllerState` path is deprecated and returned no state against the PSVR2 driver, 2026-12-10); unit 20/20 + `sim` pipeline-verified; live session validation pending (§5). Journal markers: `action API live` → `INPUT CONFIRMED` |
 | VR keyboard text | same path, bridge socket `type`/`key`/`combo` | 🔧 `vr-forward` (the VR-side client) sends key events via its `key_map` (face buttons; unbound by default); full text input awaits the VR-keyboard UI phase (§6) |
 | Any local app | bridge socket directly (`tests/bridge-send.py`) | ✅ proven end-to-end |
 
