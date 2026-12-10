@@ -19,6 +19,12 @@
 #      focus there (Mutter focus-mode=click), with the previously focused
 #      window receiving nothing. Geometry is discovered behaviorally from
 #      the targets' ENTER/LEAVE/MOTION logs.
+#   5. double-click delivery: two EIS clicks at one position ~120 ms apart
+#      must register as a double-click (GTK n_press=2); a ~600 ms pair must
+#      stay two singles (negative control).
+#   6. stuck-key cleanup (R6): a one-shot client that presses a key and
+#      dies without key-up — the daemon must release the held key on
+#      client disconnect.
 #
 # Manual companion procedure (not automatable without window-position
 # tooling): Firefox — see docs/STEAMVR_INTEGRATION.md §7.
@@ -313,6 +319,41 @@ fi
 
 kill -9 "$dpid" 2>/dev/null
 wait "$dpid" 2>/dev/null
+echo
+
+echo "== Phase 6: stuck-key cleanup on client disconnect (R6)"
+# A one-shot client presses a key and exits WITHOUT sending key-up. The
+# daemon tracks per-client held keys and must inject the key-up when the
+# client disconnects, so no key can stay stuck down in Mutter. Without the
+# fix, the press arrives but no release ever does (the key stays held).
+klog="$OUT/stuckkey.log"
+rm -f "$klog"
+python3 "$ROOT/tests/test-target.py" "$klog" >/dev/null 2>&1 &
+kpid=$!; PIDS+=("$kpid"); sleep 3
+
+"$BRIDGE" abs 1536 864 >/dev/null; sleep 0.3
+"$BRIDGE" click >/dev/null;        sleep 0.4   # focus the window
+
+# one-shot: press 'a' and exit (disconnect) WITHOUT sending key-up
+"$BRIDGE" key a down >/dev/null 2>&1; sleep 1.2
+
+# match on keyval (0x61 = 'a'): test-target's Gdk.key_name() falls back to
+# hex on this GTK4 build, so the name= field is unreliable.
+np="$(grep -c $'\tKEY\t.*keyval=0x61\\b' "$klog" 2>/dev/null)"; np="${np:-0}"
+nr="$(grep -c $'\tKEY_RELEASE\t.*keyval=0x61\\b' "$klog" 2>/dev/null)"; nr="${nr:-0}"
+if [ "$np" -ge 1 ]; then
+	ok "stuck-key: key press delivered"
+else
+	bad "stuck-key: key press delivered" "no KEY a in log"
+fi
+if [ "$nr" -ge 1 ]; then
+	ok "stuck-key: held key released on client disconnect (no stuck key)"
+else
+	bad "stuck-key: held key released on client disconnect" "no KEY_RELEASE a — key would stay stuck"
+fi
+
+kill -USR1 "$kpid" 2>/dev/null; sleep 1
+kill -9 "$kpid" 2>/dev/null; wait "$kpid" 2>/dev/null
 echo
 
 echo "=========================================="

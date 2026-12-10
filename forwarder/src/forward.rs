@@ -359,6 +359,19 @@ pub fn run_forward() {
     let mut ncmd = 0u64;
     let mut warned_no_state = false;
 
+    // R8 resilience: state-critical commands (click/key) rejected while the
+    // session is not Ready are buffered and retried FIFO until a TTL, so a
+    // transient pause neither loses a click nor strands a key-down without
+    // its key-up. Motion/scroll are stale by nature and are dropped instead
+    // (counted as `suppressed`). Ordering is preserved: the queue drains
+    // before any new command is sent.
+    let pending_ttl = Duration::from_millis(600);
+    let pending_cap = 16usize;
+    let mut pending: std::collections::VecDeque<(String, Instant)> =
+        std::collections::VecDeque::new();
+    let mut not_ready = false;
+    let mut suppressed = 0u64;
+
     loop {
         let now = Instant::now();
         let dt = now - last;
@@ -373,14 +386,70 @@ pub fn run_forward() {
             warned_no_state = true;
         }
 
+        // 1) drain the pending queue first (FIFO; stop at the first still-
+        //    not-ready reply so newer commands cannot overtake older ones)
+        while let Some((pcmd, enq)) = pending.front().cloned() {
+            if now.duration_since(enq) > pending_ttl {
+                pending.pop_front();
+                eprintln!("[forward] pending '{pcmd}' expired after {pending_ttl:?} — dropped");
+                continue;
+            }
+            match bridge.send(&pcmd) {
+                Ok(r) if r.starts_with("OK") => {
+                    pending.pop_front();
+                    not_ready = false;
+                    ncmd += 1;
+                    if verbose {
+                        println!("[forward] -> {pcmd} = {r} (pending retry)");
+                    }
+                }
+                Ok(r) if r.contains("not ready") => break, // session still paused
+                Ok(r) => {
+                    pending.pop_front();
+                    eprintln!("[forward] bridge replied '{r}' to pending '{pcmd}'");
+                }
+                Err(e) => {
+                    eprintln!("[forward] bridge send failed: {e}; exiting");
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        // 2) map this frame and send (buffering state-critical commands
+        //    while the session is paused)
         for c in fwd.step(ls.as_ref(), rs.as_ref(), now, dt) {
+            let critical = c.starts_with("click") || c.starts_with("key");
+            if not_ready {
+                if critical {
+                    if pending.len() >= pending_cap {
+                        let old = pending.pop_front();
+                        eprintln!("[forward] pending overflow — dropped oldest \
+                                   '{:?}'", old.map(|(s, _)| s));
+                    }
+                    pending.push_back((c, now));
+                } else {
+                    suppressed += 1; // stale motion/scroll: drop, never replay
+                }
+                continue;
+            }
             match bridge.send(&c) {
                 Ok(r) => {
                     ncmd += 1;
                     if verbose {
                         println!("[forward] -> {c} = {r}");
                     }
-                    if !r.starts_with("OK") {
+                    if r.contains("not ready") {
+                        if !not_ready {
+                            eprintln!("[forward] session not ready ({r}) — buffering \
+                                       state-critical commands");
+                        }
+                        not_ready = true;
+                        if critical && pending.len() < pending_cap {
+                            pending.push_back((c, now));
+                        } else if !critical {
+                            suppressed += 1;
+                        }
+                    } else if !r.starts_with("OK") {
                         eprintln!("[forward] bridge replied '{r}' to '{c}'");
                     }
                 }
@@ -394,8 +463,9 @@ pub fn run_forward() {
         if last_beat.elapsed() >= Duration::from_secs(5) {
             let lp = ls.map(|s| s.packet_num).unwrap_or(0);
             let rp = rs.map(|s| s.packet_num).unwrap_or(0);
-            println!("[forward] {:>4}s cmds={ncmd} packets L={lp} R={rp}",
-                     last_beat.elapsed().as_secs());
+            println!("[forward] {:>4}s cmds={ncmd} packets L={lp} R={rp} \
+                      pending={} suppressed={suppressed}",
+                     last_beat.elapsed().as_secs(), pending.len());
             last_beat = Instant::now();
         }
         std::thread::sleep(Duration::from_millis(10));

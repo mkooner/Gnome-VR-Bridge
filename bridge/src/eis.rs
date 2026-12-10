@@ -46,6 +46,10 @@ pub struct Stats {
     pub reconnects: u64,
     pub sessions_started: u64,
     pub errors: u64,
+    /// Commands rejected because the session was not Ready (transient
+    /// pauses/reconnects). Observability for input loss — the counter is
+    /// summarized to the journal on every recovery to Ready.
+    pub dropped_not_ready: u64,
 }
 
 pub struct EisSession {
@@ -68,6 +72,11 @@ pub struct EisSession {
     emulate_seq: u32,
     session_started: Option<Instant>,
     connecting_since: Option<Instant>,
+    /// Last successfully injected absolute pointer position (x, y, when).
+    /// Diagnostics: tells a client "where the cursor was last set by us" —
+    /// relative motion and physical-mouse movement are invisible here, so
+    /// this is a lower bound, not the live cursor position.
+    last_abs: Option<(f64, f64, Instant)>,
 }
 
 #[derive(Clone)]
@@ -99,6 +108,7 @@ impl EisSession {
             emulate_seq: 0,
             session_started: None,
             connecting_since: None,
+            last_abs: None,
         }
     }
 
@@ -174,6 +184,7 @@ impl EisSession {
         self.keyboard = None;
         self.session_started = None;
         self.connecting_since = None;
+        self.last_abs = None;
     }
 
     /// Process pending oeffis events. Returns Ok(()) normally; Err(msg) when
@@ -317,6 +328,10 @@ impl EisSession {
                     dev.ready = true;
                 }
                 let name = c_str_to_string(ei_device_get_name(d));
+                // INFO (not debug): device transitions are rare and critical
+                // for diagnosing input gaps.
+                eprintln!("[bridge][eis] device resumed '{name}' (emulating seq {})",
+                          self.emulate_seq);
                 self.log(&format!("device resumed '{name}' (emulating seq {})", self.emulate_seq));
                 if self.state != SessionState::Ready
                     && (self.pointer.as_ref().map(|p| p.ready).unwrap_or(false)
@@ -329,9 +344,17 @@ impl EisSession {
             }
             EI_EVENT_DEVICE_PAUSED => {
                 let d = ei_event_get_device(ev);
+                let name = if d.is_null() {
+                    String::from("?")
+                } else {
+                    c_str_to_string(ei_device_get_name(d))
+                };
                 if let Some(dev) = self.find_device_mut(d) {
                     dev.ready = false;
                 }
+                // INFO (not debug): a paused device means injected input is
+                // being dropped — exactly what diagnostics need to see.
+                eprintln!("[bridge][eis] device paused '{name}'");
                 self.log("device paused");
             }
             _ => {}
@@ -425,6 +448,7 @@ impl EisSession {
             ei_device_frame(d, self.now());
         }
         self.stats.motions += 1;
+        self.last_abs = Some((x, y, Instant::now()));
         Ok(())
     }
 
@@ -526,12 +550,16 @@ impl EisSession {
             .map(|t| t.elapsed().as_secs())
             .unwrap_or(0);
         let awaiting_approval = self.awaiting_approval();
+        let last_abs = self.last_abs.map(|(x, y, t)| serde_json::json!({
+            "x": x, "y": y, "age_ms": t.elapsed().as_millis() as u64,
+        }));
         serde_json::json!({
             "state": self.state.as_str(),
             "awaiting_approval": awaiting_approval,
             "seat": self.seat_name,
             "uptime_s": uptime,
             "last_error": self.last_error,
+            "last_abs": last_abs,
             "devices": {
                 "pointer": self.pointer.as_ref().map(|d| serde_json::json!({
                     "name": d.name, "ready": d.ready })),

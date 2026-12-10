@@ -123,7 +123,10 @@ anywhere (grep-verified).
 | Fix | Where | Verification |
 |---|---|---|
 | Trigger double-tap → double-click | `forwarder/src/forward.rs` (`f7eb03a`) | 12/12 unit tests; `sim` delivery vs live bridge (clicks 0→3, errors 0) |
-| Double-click delivery test (positive + negative control) | `tests/run-app-matrix-test.sh` phase 5; `tests/test-target.py` logs `npress`/`DOUBLE_CLICK` | 28/28 matrix, run 2026-12-10 |
+| Double-click delivery test (positive + negative control) | `tests/run-app-matrix-test.sh` phase 5; `tests/test-target.py` logs `npress`/`DOUBLE_CLICK` | Matrix phase 5, run 2026-12-10 |
+| **R6**: per-client held-key tracking; daemon injects key-up for every key a client left held on disconnect | `bridge/src/socket.rs`, `bridge/src/main.rs` | Matrix phase 6: one-shot client presses 'a' and dies → press + cleanup release both observed (same-ms) |
+| **R8**: `dropped_not_ready` counter + recovery summary; forwarder buffers click/key commands (600 ms TTL, FIFO, cap 16) and drops stale motion/scroll | `bridge/src/eis.rs`, `bridge/src/main.rs`, `forwarder/src/forward.rs` | Code review + build; recovery summary log path; forwarder unit tests 12/12 |
+| **Phase 7 diagnostics**: log timestamps + command sequence + client attribution; INFO device pause/resume; `last_abs` in status; `scripts/diagnose-input.sh` snapshot command; AT-SPI `focus` mode (best-effort) | `bridge/src/main.rs`, `bridge/src/eis.rs`, `scripts/diagnose-input.sh`, `tests/atspi-dump.py` | Snapshot script verified against the live daemon |
 
 ## 6. Required GNOME Shell / service changes
 
@@ -152,20 +155,43 @@ activated" causes live:
 5. No INFO-level device pause/ready telemetry (drops during PAUSED are
    silent).
 
-Plan (pending go-ahead): add monotonic timestamps + command sequencing +
-inter-arrival timing + client attribution + pause-transition logging to the
-daemon; expose last-pointer-command in `status`; keep normal-operation
-logging at INFO-quiet.
+**Implemented 2026-12-10** (all items addressed, with one caveat):
+
+1. ✅ `last_abs` (x, y, age_ms) in `status` — the daemon's own last absolute
+   injection. Caveat: relative motions and physical-mouse movement remain
+   invisible (no API to read the live cursor), so it is a lower bound.
+2. ✅ Debug command logs now carry monotonic ms since daemon start, a
+   command sequence number, and the client id:
+   `[bridge][cmd t=123456ms #42 c3] "click left" -> OK`.
+3. ✅ Best-effort: `tests/atspi-dump.py focus` reports ACTIVE windows;
+   `scripts/diagnose-input.sh` snapshots it. Caveat: on this stack AT-SPI
+   reports `focused` on the Shell's Main stage and no ACTIVE app window,
+   so app-level focus visibility remains behavioral (which window's log
+   receives the events — what the matrix asserts).
+4. ✅ Client ids assigned per connection and included in connect/disconnect
+   and command logs.
+5. ✅ Device pause/resume now log at INFO (not debug-only); the
+   `dropped_not_ready` counter is summarized to the journal on every
+   recovery to Ready.
+
+**Diagnostic command**: `scripts/diagnose-input.sh [outfile]` — one
+snapshot of bridge status (incl. new fields), AT-SPI active window, portal
+processes, forwarder presence, journal + install-log `[bridge]` lines, and
+input-policy settings, with interpretation hints. Run it while reproducing
+a problem; for per-command detail enable DebugLogging first.
 
 ## 8. Testing status
 
 **Performed (no VR required):**
 
-- Matrix 28/28 (2026-12-10): native Wayland delivery, XWayland delivery,
-  gedit scroll, click-to-activate/focus transfer, **double-click delivery**.
+- Matrix **30/30** (2026-12-10, hardened daemon): native Wayland delivery,
+  XWayland delivery, gedit scroll, click-to-activate/focus transfer,
+  **double-click delivery** (phase 5), **stuck-key cleanup on client
+  disconnect** (phase 6 — press + cleanup release observed in the same ms).
 - Forwarder unit tests 12/12; `sim` vs live bridge.
 - Journal forensic analysis (connection history, session logs).
 - Mutter 51.2 / portal-gnome source + binary verification.
+- `scripts/diagnose-input.sh` snapshot verified against the live daemon.
 
 **Could not be performed (VR-blocked — user constraint: no SteamVR launches,
 VRAM occupied):** the entire live controller path — `vr-forward probe`
@@ -190,8 +216,16 @@ stuck keys in any run; soak pending.
 - **No drag**: protocol has atomic click only (no button down/up) — VR users
   cannot drag windows or select-by-hold yet.
 - **ASCII-only `type`**: Mutter's EIS seat has no TEXT capability.
-- **Drops during session pauses** (R8) until a retry/queue fix lands.
-- **Stuck keys on forwarder exit** (R6) until the exit-cleanup fix lands.
+- **Drops during session pauses** (R8) — mitigated: click/key commands are
+  buffered by the forwarder (600 ms TTL, FIFO) and every drop is counted
+  (`dropped_not_ready`) + summarized in the journal on recovery. Drops
+  older than the TTL are still lost (stale input is worse than none), but
+  they are now visible.
+- **Stuck keys on client death** (R6) — mitigated: the daemon tracks
+  per-client held keys and injects the missing key-ups on disconnect
+  (verified by matrix phase 6). Residual: a key-up dropped *while the
+  client stays connected* is covered by the forwarder's buffer, not the
+  daemon.
 - **`abs` space ambiguity** (R1) for non-`rel` clients.
 - Pointer acceleration of the virtual device may differ from the physical
   mouse (residual feel risk; tunable via forwarder `pointer_speed`).

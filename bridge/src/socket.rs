@@ -4,6 +4,7 @@
 // 0700 runtime dir — only the same user can inject input (documented in
 // docs/VR_INPUT_PROTOCOL.md).
 
+use std::collections::HashSet;
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
@@ -17,9 +18,14 @@ const MAX_LINE: usize = 64 * 1024;
 pub const DISCONNECTED: &str = "\x00DISCONNECT";
 
 struct Client {
+    id: u64,
     stream: UnixStream,
     read_buf: Vec<u8>,
     write_buf: Vec<u8>,
+    /// Keycodes this client pressed but never released (R6 cleanup: on
+    /// disconnect the daemon injects key-up for each, so a crashed or
+    /// Ctrl-C'd client cannot leave a key stuck down in Mutter).
+    held_keys: HashSet<u32>,
 }
 
 pub struct SocketServer {
@@ -87,9 +93,11 @@ impl SocketServer {
                     self.next_id += 1;
                     eprintln!("[bridge][sock] client {id} connected");
                     self.clients.push(Client {
+                        id,
                         stream,
                         read_buf: Vec::with_capacity(1024),
                         write_buf: Vec::new(),
+                        held_keys: HashSet::new(),
                     });
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
@@ -187,10 +195,32 @@ impl SocketServer {
         self.clients.get(idx).map(|c| !c.write_buf.is_empty()).unwrap_or(false)
     }
 
-    pub fn remove_client(&mut self, idx: usize) {
+    /// Stable per-connection id (for log attribution). 0 if idx is invalid.
+    pub fn client_id(&self, idx: usize) -> u64 {
+        self.clients.get(idx).map(|c| c.id).unwrap_or(0)
+    }
+
+    /// Record a key state change for client `idx` (R6: keys pressed but
+    /// never released are cleaned up when the client goes away).
+    pub fn note_key(&mut self, idx: usize, keycode: u32, press: bool) {
+        if let Some(c) = self.clients.get_mut(idx) {
+            if press {
+                c.held_keys.insert(keycode);
+            } else {
+                c.held_keys.remove(&keycode);
+            }
+        }
+    }
+
+    /// Remove client `idx` and return the keycodes it left held, so the
+    /// caller can inject the matching key-up events (R6).
+    pub fn remove_client(&mut self, idx: usize) -> Vec<u32> {
         if idx < self.clients.len() {
-            eprintln!("[bridge][sock] client disconnected");
-            self.clients.remove(idx);
+            let c = self.clients.remove(idx);
+            eprintln!("[bridge][sock] client {} disconnected", c.id);
+            c.held_keys.into_iter().collect()
+        } else {
+            Vec::new()
         }
     }
 }

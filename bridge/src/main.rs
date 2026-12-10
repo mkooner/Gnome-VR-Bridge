@@ -14,7 +14,8 @@ mod keycode;
 mod protocol;
 mod socket;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use eis::{EisSession, SessionState};
@@ -22,6 +23,13 @@ use protocol::Command;
 use socket::{SocketServer, DISCONNECTED};
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+static CMD_SEQ: AtomicU64 = AtomicU64::new(0);
+static START: OnceLock<Instant> = OnceLock::new();
+
+/// Monotonic ms since daemon start — for log timestamps.
+fn now_ms() -> u64 {
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
 
 extern "C" fn handle_signal(_sig: libc::c_int) {
     SHUTDOWN.store(true, Ordering::SeqCst);
@@ -71,7 +79,8 @@ fn parse_args() -> Result<Args, String> {
     Ok(Args { socket_path, debug, no_dbus })
 }
 
-fn execute_command(session: &mut EisSession, line: &str) -> String {
+fn execute_command(session: &mut EisSession, server: &mut SocketServer,
+                   client_idx: usize, line: &str) -> String {
     session.stats.commands_total += 1;
     let cmd = match protocol::parse_line(line) {
         Ok(c) => c,
@@ -82,6 +91,7 @@ fn execute_command(session: &mut EisSession, line: &str) -> String {
         Command::Ping => "pong\n".into(),
         other => {
             if session.state != SessionState::Ready {
+                session.stats.dropped_not_ready += 1;
                 return format!("ERR session not ready (state={})\n",
                                session.state.as_str());
             }
@@ -90,7 +100,15 @@ fn execute_command(session: &mut EisSession, line: &str) -> String {
                 Command::Rel(dx, dy) => session.move_rel(dx, dy),
                 Command::Click(btn) => session.click(btn),
                 Command::Scroll(steps) => session.scroll(steps),
-                Command::Key(code, press) => session.key(code, press),
+                Command::Key(code, press) => {
+                    let r = session.key(code, press);
+                    // R6: remember the key only once actually injected, so a
+                    // client that dies before its key-up can be cleaned up.
+                    if r.is_ok() {
+                        server.note_key(client_idx, code, press);
+                    }
+                    r
+                }
                 Command::Mod(name, press) => {
                     match keycode::modifier_keycode(&name) {
                         Some(code) => session.key(code, press),
@@ -119,6 +137,20 @@ fn execute_command(session: &mut EisSession, line: &str) -> String {
                 Ok(()) => "OK\n".into(),
                 Err(e) => format!("ERR {e}\n"),
             }
+        }
+    }
+}
+
+/// Inject key-up for every key a client left held (R6 cleanup on disconnect).
+fn release_held_keys(session: &mut EisSession, held: Vec<u32>) {
+    if held.is_empty() {
+        return;
+    }
+    eprintln!("[bridge] client left {} key(s) held — releasing (t={}ms)",
+              held.len(), now_ms());
+    for code in held {
+        if let Err(e) = session.key(code, false) {
+            eprintln!("[bridge] held-key release failed (keycode {code}): {e}");
         }
     }
 }
@@ -182,6 +214,7 @@ fn main() {
     session.start();
 
     let mut last_state = session.state;
+    let mut drops_seen: u64 = 0;
     let mut reconnect_at: Option<Instant> = None;
     let mut backoff = Duration::from_secs(2);
     let max_backoff = Duration::from_secs(30);
@@ -303,17 +336,22 @@ fn main() {
             if revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0 {
                 let lines = server.read_client(i);
                 if lines.len() == 1 && lines[0] == DISCONNECTED {
-                    server.remove_client(i);
+                    let held = server.remove_client(i);
+                    release_held_keys(&mut session, held);
                     continue;
                 }
                 for line in lines {
                     if line == DISCONNECTED {
-                        server.remove_client(i);
+                        let held = server.remove_client(i);
+                        release_held_keys(&mut session, held);
                         break;
                     }
-                    let resp = execute_command(&mut session, &line);
+                    let resp = execute_command(&mut session, &mut server, i, &line);
                     if session.debug {
-                        eprintln!("[bridge][cmd] {:?} -> {}", line.trim_end(), resp.trim_end());
+                        let seq = CMD_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+                        eprintln!("[bridge][cmd t={}ms #{} c{}] {:?} -> {}",
+                                  now_ms(), seq, server.client_id(i),
+                                  line.trim_end(), resp.trim_end());
                     }
                     server.queue_response(i, &resp);
                 }
@@ -330,6 +368,12 @@ fn main() {
             last_state = session.state;
             if session.state == SessionState::Ready {
                 backoff = Duration::from_secs(2); // reset on success
+                let d = session.stats.dropped_not_ready.saturating_sub(drops_seen);
+                if d > 0 {
+                    eprintln!("[bridge] {d} command(s) were dropped while not ready (total {})",
+                              session.stats.dropped_not_ready);
+                }
+                drops_seen = session.stats.dropped_not_ready;
             }
         }
 

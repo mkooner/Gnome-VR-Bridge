@@ -74,11 +74,25 @@ Key names: `a`–`z`, `0`–`9`, `enter`/`return`, `space`, `tab`, `esc`,
   "stats": {
     "commands_total": 0, "motions": 0, "clicks": 0, "scrolls": 0,
     "keys": 0, "typed_chars": 0, "reconnects": 0,
-    "sessions_started": 1, "errors": 0
+    "sessions_started": 1, "errors": 0, "dropped_not_ready": 0
   },
+  "last_abs": {"x": 1536.0, "y": 864.0, "age_ms": 4210},
   "epoch": 1796847425
 }
 ```
+
+Notes:
+- `dropped_not_ready`: commands rejected while the session was not Ready
+  (transient pauses/reconnects). The journal summarizes drops on every
+  recovery to Ready. Clients should treat `ERR session not ready` as
+  retryable for state-critical commands (click/key) — `vr-forward` buffers
+  them for 600 ms.
+- `last_abs`: the most recent successfully injected absolute position and
+  its age. Relative motions and physical-mouse movement are NOT visible
+  here — this is a lower bound, not the live cursor position.
+- When a client disconnects, the daemon injects key-up for every key that
+  client left held (no stuck keys after crashes/Ctrl-C). The journal logs
+  `client left N key(s) held — releasing`.
 
 ## D-Bus service (status & control)
 

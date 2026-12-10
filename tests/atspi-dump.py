@@ -137,9 +137,36 @@ def cmd_scrollval(substr):
         print("(no scrollbar values readable)")
 
 
+def cmd_focus():
+    """Report the ACTIVE window per application (AT-SPI state).
+
+    Diagnostics: shows which window currently owns activation/focus, so a
+    'click delivered but wrong window activated' report can be correlated.
+    """
+    d = Atspi.get_desktop(0)
+    found = False
+    for i in range(d.get_child_count()):
+        app = d.get_child_at_index(i)
+        if not app:
+            continue
+        for j in range(app.get_child_count()):
+            w = app.get_child_at_index(j)
+            if not w:
+                continue
+            try:
+                if w.get_state_set().contains(Atspi.StateType.ACTIVE):
+                    print(f"ACTIVE: {app.get_name()!r} {w.get_name()!r} "
+                          f"[{w.get_role_name()}]")
+                    found = True
+            except Exception:
+                continue
+    if not found:
+        print("(no ACTIVE window reported)")
+
+
 if __name__ == "__main__":
     if len(sys.argv) < 2:
         print(__doc__)
         sys.exit(2)
     {"list": cmd_list, "center": cmd_center, "text": cmd_text,
-     "scrollval": cmd_scrollval}[sys.argv[1]](*sys.argv[2:])
+     "scrollval": cmd_scrollval, "focus": cmd_focus}[sys.argv[1]](*sys.argv[2:])
