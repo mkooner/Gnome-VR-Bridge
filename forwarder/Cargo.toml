@@ -1,0 +1,11 @@
+[package]
+name = "vr-forward"
+version = "0.1.0"
+edition = "2021"
+description = "SteamVR controller input forwarder for gnome-vr-bridge"
+
+[dependencies]
+openvr = "0.9.0"
+
+[profile.release]
+strip = true
