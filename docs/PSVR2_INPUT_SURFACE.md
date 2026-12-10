@@ -103,20 +103,33 @@ Requires an action manifest; `vr-forward` can ship its own minimal manifest
 the probe shows no legacy state for the Sense controllers, or if Create/
 Options become required for the keyboard mapping, switch to the action view.
 
-## 6. Forwarder mapping proposal (MVP, pending probe confirmation)
+## 6. Forwarder mapping (implemented in `forwarder/src/forward.rs`)
 
-| Control | Forwarded as | Bridge command |
-|---|---|---|
-| Right stick | pointer motion (relative w/ acceleration, or absolute — decide from probe feel) | `rel` / `abs` |
-| R2 (or Cross) | left click | `click left` |
-| L2 (or Square) | right click | `click right` |
-| Left stick | scroll (vertical) | `scroll ±N` |
-| Stick clicks / Triangle / Circle | key candidates (probe-confirmed bits) | `key` / `combo` |
-| Create / Options | **not available via legacy view** — action view or leave unmapped | — |
+The mapping is implemented and unit-tested (8/8) + sim-verified (`vr-forward
+sim` drives the real bridge with synthetic states). Current defaults:
 
-The probe run (`vr-forward probe <secs>`, timestamped events) confirms the
-table empirically: which bits/axes actually fire, which bit the stick click
-uses, and whether the legacy view is populated at all in a live session.
+| Control | Forwarded as | Bridge command | Config knob |
+|---|---|---|---|
+| Right stick | relative pointer motion (velocity, deadzone + accel curve) | `rel dx dy` | `pointer_*` |
+| R2 (analog pull) | left click (threshold + hysteresis: one click per pull) | `click left` | `click_*` |
+| Left stick (Y) | wheel scroll (rate-limited while deflected) | `scroll ±N` | `scroll_*` |
+| Face buttons | keys — **unbound by default** (edge-triggered down/up) | `key <name> down/up` | `key_map` |
+| Create / Options | **not available via legacy view** — would need the action view (§5) | — | — |
+
+Design notes:
+- **Relative pointer** (not absolute): the protocol recommends `rel` for
+  production clients (space-independent); a thumbstick is a velocity input,
+  so deflection → cursor speed is the natural feel.
+- **Trigger hysteresis**: fires once past `click_on` (0.55), re-arms only
+  below `click_off` (0.35) — a held trigger does not machine-gun clicks.
+- **Face buttons unbound by default**: binding arbitrary keystrokes without
+  user direction is avoided; `key_map` is a one-line-per-binding table.
+
+**Still needs live confirmation** (`vr-forward probe` → tune `Config`):
+the exact axis component carrying the trigger (`axis[1].x` vs `.y`), the
+stick/scroll Y signs (`pointer_y_invert`, `scroll_y_invert`), pointer speed,
+and whether the legacy view is populated at all (if packets stay 0 / no
+roles → action view, §5).
 
 ## 7. Probe expectations (live session)
 

@@ -8,10 +8,14 @@ responsibility (`forwarder/vr-forward`); third-party overlays (WayVR etc.)
 are explicitly **out of scope** and nothing here depends on them.
 
 **Tested vs. untested honesty:** everything marked ✅ has been verified on
-this machine (see docs/TESTING.md and §7). The live VR-session checklist
-(§5) is **pending** — `vr-forward`'s forward mode is not implemented yet
-(only the input-surface probe exists). It is written so you (or anyone) can
-execute and record it once the forwarder lands.
+this machine (see docs/TESTING.md and §7). `vr-forward`'s **forward mode is
+implemented** — its mapping engine is unit-tested (8/8) and its full pipeline
+(mapping → socket → EIS → app) is verified via `vr-forward sim` against the
+live bridge. What is **still pending** is the live VR-session validation
+(§5): the exact PSVR2 bit/axis layout, motion signs, and feel must be
+confirmed against a real session with `vr-forward probe` + `vr-forward
+forward`. The checklist is written so you (or anyone) can execute and record
+it.
 
 ## 1. Architecture
 
@@ -57,8 +61,8 @@ no mode switching, same focus) — proven 13/13 concurrent + 60/60 soak
 |---|---|---|
 | Physical mouse | direct to Mutter | ✅ always works |
 | Physical keyboard | direct to Mutter | ✅ always works |
-| VR controller pointer/click | Sense controllers → SteamVR → **vr-forward** → bridge socket → EIS | 🔨 forward mode in development; input surface mapped (docs/PSVR2_INPUT_SURFACE.md); live session pending (§5) |
-| VR keyboard text | same path, bridge socket `type`/`key`/`combo` | 🔨 same; protocol ✅ tested, VR-side client pending |
+| VR controller pointer/click | Sense controllers → SteamVR → **vr-forward** → bridge socket → EIS | 🔧 forward mode implemented (unit 8/8 + `sim` pipeline-verified); input surface mapped (docs/PSVR2_INPUT_SURFACE.md); live session validation pending (§5) |
+| VR keyboard text | same path, bridge socket `type`/`key`/`combo` | 🔧 `vr-forward` (the VR-side client) sends key events via its `key_map` (face buttons; unbound by default); full text input awaits the VR-keyboard UI phase (§6) |
 | Any local app | bridge socket directly (`tests/bridge-send.py`) | ✅ proven end-to-end |
 
 The bridge socket is the programmable path: any app that can write a line to
@@ -81,8 +85,12 @@ scripts/diagnose-pipewire.sh       # capture/plumbing (docs/PIPEWIRE_DIAGNOSTICS
 #    The desktop appears in the headset via SteamVR's own capture.
 
 # 2. VR input forwarding (until an auto-start component exists):
-#    with the SteamVR session running,
-forwarder/target/release/vr-forward forward    # ← not implemented yet
+#    a) confirm the controller surface once per driver/session change:
+forwarder/target/release/vr-forward probe 45   # timestamped bit/axis log
+#    b) then forward live (right-stick=pointer, R2=click, left-stick=scroll):
+forwarder/target/release/vr-forward forward    # Ctrl-C to stop
+#    (no VR session handy? `vr-forward sim` exercises the same mapping →
+#     bridge → EIS path with synthetic states.)
 ```
 
 Dev/manual alternative: `scripts/start-bridge.sh` runs the daemon yourself
@@ -140,10 +148,13 @@ gesture level; type slowly. `hold`/`type` block the daemon loop briefly.
 Mutter's EIS seat has no TEXT capability — the bridge maps ASCII keycodes
 with synthesized Shift (non-ASCII unmapped).
 
-## 6. Future work (not implemented)
+## 6. Future work
 
-- **vr-forward forward mode** — the mapping from the probe run → bridge
-  commands (the immediate next step; see docs/PSVR2_INPUT_SURFACE.md §6).
+- **Live validation of forward mode** — the mapping engine is implemented and
+  unit/sim-tested, but the PSVR2 bit/axis layout, motion signs, and pointer
+  feel must be confirmed against a real session (`vr-forward probe` → tune
+  `Config` → `vr-forward forward` → §5 checklist). See
+  docs/PSVR2_INPUT_SURFACE.md §6.
 - **SteamVR auto-start component** so the forwarder launches with the
   session instead of manually.
 - **VR keyboard UI** — a proper in-headset keyboard (the face buttons/stick

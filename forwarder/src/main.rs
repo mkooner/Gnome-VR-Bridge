@@ -1,14 +1,22 @@
 //! vr-forward — SteamVR controller input forwarder for gnome-vr-bridge.
 //!
-//! This first iteration is the **input-surface probe** (`vr-forward probe
-//! [seconds]`): it connects to the running SteamVR session, enumerates tracked
-//! devices, and prints legacy controller-state changes (button bitmask +
-//! analog axes) so the PSVR2 (DriverKit / monado_psvr2) controller mapping can
-//! be measured empirically before the mapping/forwarding phase is written.
+//! Modes:
+//!   probe [seconds]  — measure the input surface: connect to the running
+//!                      SteamVR session, enumerate devices, print legacy
+//!                      controller-state changes (see below).
+//!   forward          — live forwarding: read controller state and send the
+//!                      mapped pointer/click/scroll/key commands to the bridge
+//!                      socket (docs/VR_INPUT_PROTOCOL.md). Needs a running
+//!                      SteamVR session + the bridge daemon.
+//!   sim              — feed scripted synthetic controller states through the
+//!                      SAME mapping and send real bridge commands; lets the
+//!                      whole pipeline (mapping -> socket -> EIS -> app) be
+//!                      exercised without a VR session.
 //!
-//! Target protocol: the bridge unix socket (docs/VR_INPUT_PROTOCOL.md); the
-//! bridge injects via EIS. Chain: PSVR2 controllers -> SteamVR -> vr-forward
-//! -> bridge socket -> EIS -> GNOME.
+//! Chain: PSVR2 controllers -> SteamVR -> vr-forward -> bridge socket -> EIS
+//! -> GNOME. Mapping reference: docs/PSVR2_INPUT_SURFACE.md.
+
+mod forward;
 
 use std::time::{Duration, Instant};
 
@@ -53,15 +61,24 @@ fn legend_name(bit: u32, legend: &[(u64, &'static str)]) -> String {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mode = args.get(1).map(|s| s.as_str()).unwrap_or("probe");
-    if mode != "probe" {
-        eprintln!("vr-forward: unknown mode '{mode}' (only 'probe' exists so far)");
-        std::process::exit(2);
+    match mode {
+        "probe" => {
+            let duration_s: u64 = args
+                .get(2)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(15);
+            run_probe(duration_s);
+        }
+        "forward" => forward::run_forward(),
+        "sim" => forward::run_sim(),
+        other => {
+            eprintln!("vr-forward: unknown mode '{other}' (probe|forward|sim)");
+            std::process::exit(2);
+        }
     }
-    let duration_s: u64 = args
-        .get(2)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(15);
+}
 
+fn run_probe(duration_s: u64) {
     // 1. Connect to the running SteamVR session.
     let ctx = unsafe { vr_init(ApplicationType::Other) };
     let ctx = match ctx {

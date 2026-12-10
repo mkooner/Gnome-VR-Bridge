@@ -10,10 +10,12 @@ Mutter 51.2 (13/13 automated checks against the production daemon, 10/10
 D-Bus checks, 30-min soak). EIS delivery across application types
 **proven** (25/25: native Wayland, XWayland, scroll, and
 click-to-activate/focus-transfer — `tests/run-app-matrix-test.sh`). The
-VR-controller forwarder
-(`forwarder/vr-forward`) is in development: input surface mapped
-([docs/PSVR2_INPUT_SURFACE.md](docs/PSVR2_INPUT_SURFACE.md)), probe phase
-done, forward mode next. The live VR-session checklist is in
+VR-controller forwarder (`forwarder/vr-forward`) has its **forward mode
+implemented** — mapping engine unit-tested (8/8) and full pipeline verified
+via `vr-forward sim` against the live bridge; input surface mapped in
+[docs/PSVR2_INPUT_SURFACE.md](docs/PSVR2_INPUT_SURFACE.md). **Live VR-session
+validation is the remaining step** (confirm bit/axis layout + feel with
+`vr-forward probe`/`forward`); the checklist is in
 [docs/STEAMVR_INTEGRATION.md](docs/STEAMVR_INTEGRATION.md) §5.
 
 ## How it works
@@ -60,7 +62,7 @@ GNOME Shell extension ◄──► D-Bus (io.github.gnomevrbridge)              
 | Path | What it is |
 |---|---|
 | `bridge/` | Rust daemon: libei/liboeffis FFI, unix-socket input interface, D-Bus service (zbus), reconnect supervisor |
-| `forwarder/` | `vr-forward` (Rust, OpenVR): SteamVR controller input forwarder — probe phase done, forward mode in development |
+| `forwarder/` | `vr-forward` (Rust, OpenVR): SteamVR controller input forwarder — `probe` (measure surface), `forward` (live mapping → bridge), `sim` (synthetic-state pipeline test); mapping unit-tested |
 | `extension/` | GNOME Shell extension (GJS): panel indicator, status menu, reconnect + debug toggle, **daemon supervisor** (bundles + spawns + respawns the daemon) |
 | `prototype/` | The C prototype that proved the EIS approach (`eis-proto`) — kept as reference |
 | `tests/` | Automated harness: uinput simulator, GTK4 test target, orchestrator, analyzer, app-delivery matrix, D-Bus & extension tests, AT-SPI observation helper |
@@ -121,7 +123,7 @@ OpenVR, legacy vs action view, mapping proposal) is documented in
 | 30-min soak (`scripts/soak-test.sh`) | see docs/TESTING.md §6 |
 | PipeWire/portal diagnostics (`scripts/diagnose-pipewire.sh`) | 11 OK / 3 benign WARN / 0 FAIL |
 | VR stack check (`scripts/check-vr-stack.sh`) | 7 OK / 2 expected-WARN (VR off) / 0 FAIL |
-| Live VR session (Test 10) | **pending** — checklist ready; vr-forward forward mode next |
+| Live VR session (Test 10) | **pending** — checklist ready; vr-forward forward mode implemented (unit+sim tested), live validation next |
 
 Details, evidence and reproduction steps: [docs/TESTING.md](docs/TESTING.md).
 
