@@ -182,7 +182,8 @@ fn main() {
                                 } else {
                                     "released"
                                 };
-                                println!("  {name}: button bit {bit:>2} {state}{}",
+                                println!("  [{:>6.1}s] {name}: button bit {bit:>2} {state}{}",
+                                         start.elapsed().as_secs_f32(),
                                          legend_name(bit, &legend));
                             }
                         }
@@ -194,14 +195,16 @@ fn main() {
                                 } else {
                                     "untouch"
                                 };
-                                println!("  {name}: touched bit {bit:>2} {state}{}",
+                                println!("  [{:>6.1}s] {name}: touched bit {bit:>2} {state}{}",
+                                         start.elapsed().as_secs_f32(),
                                          legend_name(bit, &legend));
                             }
                         }
                         for (ai, ax) in st.axis.iter().enumerate() {
                             let pax = &prev.axis[ai];
                             if (ax.x - pax.x).abs() > 0.01 || (ax.y - pax.y).abs() > 0.01 {
-                                println!("  {name}: axis{ai} = ({:+.2}, {:+.2})", ax.x, ax.y);
+                                println!("  [{:>6.1}s] {name}: axis{ai} = ({:+.2}, {:+.2})",
+                                         start.elapsed().as_secs_f32(), ax.x, ax.y);
                             }
                         }
                     }
