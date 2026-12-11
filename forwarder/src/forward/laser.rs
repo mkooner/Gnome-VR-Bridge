@@ -166,7 +166,13 @@ pub fn raw_hit(yaw: Option<(f32, f32)>, ctl: &Mat34, phys_w: f64, phys_h: f64,
 pub struct LaserPointer {
     snapped: bool,
     smoothed: Option<(f64, f64)>,
-    last_sent: Option<(f64, f64)>,
+    /// Last `abs` position SENT to the pointer (post-EMA, post-deadband) —
+    /// where the pointer is as far as my code knows. Pub: the click-edge log
+    /// reports this (with `last_sent_at`) so a click landing on a STALE
+    /// position is visible in the journal at a glance.
+    pub last_sent: Option<(f64, f64)>,
+    /// When `last_sent` was sent — its age exposes stale-position clicks.
+    pub last_sent_at: Option<std::time::Instant>,
     last_yaw: Option<(f32, f32)>,
     /// Last computed hit — for beat/study logging.
     pub last_hit: Option<(f64, f64)>,
@@ -186,6 +192,7 @@ impl LaserPointer {
             snapped: false,
             smoothed: None,
             last_sent: None,
+            last_sent_at: None,
             last_yaw: None,
             last_hit: None,
             invalid_streak: 0,
@@ -238,6 +245,7 @@ impl LaserPointer {
         };
         if moved {
             self.last_sent = Some(s);
+            self.last_sent_at = Some(std::time::Instant::now());
             Some(s)
         } else {
             None

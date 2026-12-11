@@ -435,10 +435,20 @@ impl EvLimiter {
 /// screen coordinates, or poses that must be mapped geometrically).
 /// Purely observational — never affects forwarding.
 
-fn study_event(t_ms: u64, ev: &EventInfo) {
+/// Pure noise filter — runs BEFORE the rate limiter at the call site.
+///
+/// Ordering matters (2026-12-10 19:00 session lesson): the limiter used to
+/// run first, so its 20-events/s budget was consumed by TrackedDeviceUpdated/
+/// PropertyChanged floods (evd reached 22657 drops in one instance), and the
+/// events that matter — DashboardActivated/Deactivated, OverlayFocusChanged,
+/// Input_HapticVibration — were dropped by MY logger whenever they arrived
+/// inside a noise burst. DashboardDeactivated never appearing in that session
+/// log was therefore NOT evidence that the dashboard did not deactivate — my
+/// own code had filtered the evidence out.
+fn study_keep(ev: &EventInfo) -> bool {
     // high-frequency/noise events carry no laser information
     match ev.event {
-        Event::TrackedDeviceUpdated | Event::PropertyChanged(_) => return,
+        Event::TrackedDeviceUpdated | Event::PropertyChanged(_) => return false,
         _ => {}
     }
     // Reserved IDs — VREvent_Reserved_0114 produced 227k lines in a single
@@ -447,9 +457,13 @@ fn study_event(t_ms: u64, ev: &EventInfo) {
     if let Event::Unknown(_) = &ev.event {
         let d = format!("{:?}", ev.event);
         if d == "Unknown(114)" || d == "Unknown(115)" {
-            return;
+            return false;
         }
     }
+    true
+}
+
+fn study_event(t_ms: u64, ev: &EventInfo) {
     let detail = match &ev.event {
         Event::MouseMove(m) | Event::MouseButtonDown(m) | Event::MouseButtonUp(m) => {
             format!("pos=({:.4},{:.4}) btn={}", m.position.0, m.position.1, m.button)
@@ -931,7 +945,9 @@ pub fn run_forward() {
         // ---- study logging (observational only; rate-limited so an event
         // flood can never contribute to log backpressure) ----
         while let Some(ev) = sys.poll_next_event() {
-            if ev_lim.allow() {
+            // filter first, rate-limit second: the limiter's 20/s budget must
+            // never be consumed by noise (see study_keep).
+            if study_keep(&ev) && ev_lim.allow() {
                 study_event(study_t0.elapsed().as_millis() as u64, &ev);
             }
         }
@@ -1037,15 +1053,23 @@ pub fn run_forward() {
             // Click-edge observability (2026-12-10 19:00 session: the user
             // pressed the click button; the 5 s beats could not show whether
             // the press reached the forwarder, or where the pointer was at
-            // that instant). Log every button edge with the current laser
-            // hit — the journal then proves click delivery + position.
+            // that instant). Report the position the pointer is ACTUALLY at
+            // as far as my code knows: the last abs SENT (post-EMA,
+            // post-deadband) plus its age. NOT the per-frame `laser_hit`,
+            // which is None on deadband frames (a still hand) — that would
+            // misreport a valid click as "invalid". The age makes a
+            // stale-position click instantly visible: `age=39.2s` = the click
+            // landed where the pointer was 39 s ago.
             if c.starts_with("button") || c.starts_with("click") {
-                flog!(
-                    "[forward] CLICK EDGE: '{c}' at laser={}",
-                    laser_hit
-                        .map(|(x, y)| format!("({x:.0},{y:.0})"))
-                        .unwrap_or_else(|| "invalid".into())
-                );
+                let pos = match laser_ptr.last_sent {
+                    Some((x, y)) => match laser_ptr.last_sent_at {
+                        Some(at) => format!("sent=({x:.0},{y:.0}) age={:.1}s",
+                                            at.elapsed().as_secs_f64()),
+                        None => format!("sent=({x:.0},{y:.0})"),
+                    },
+                    None => "never-sent (laser never produced a position)".to_string(),
+                };
+                flog!("[forward] CLICK EDGE: '{c}' {pos}");
             }
             // state-critical: a dropped click loses input; a dropped key
             // down/up or button down/up can STICK state in Mutter
@@ -1316,6 +1340,26 @@ mod tests {
         assert!(!laser_pose_usable(&mk(true, 101)), "calibrating-out-of-range");
         assert!(!laser_pose_usable(&mk(true, 201)), "out-of-range");
         assert!(!laser_pose_usable(&mk(false, 200)), "invalid pose");
+    }
+
+    /// The study noise filter must drop frame-rate noise + reserved events
+    /// and KEEP everything else — dashboard/overlay/haptic events are the
+    /// evidence for diagnosing click behaviour (2026-12-10 19:00 session:
+    /// the rate limiter ran BEFORE this filter, its floods ate the budget,
+    /// and the evidence was dropped by my own logger).
+    #[test]
+    fn study_noise_filter_keeps_dashboard_events() {
+        let ev = |e: Event| EventInfo {
+            tracked_device_index: TrackedDeviceIndex(0),
+            age: 0.0,
+            event: e,
+        };
+        assert!(!study_keep(&ev(Event::TrackedDeviceUpdated)));
+        assert!(!study_keep(&ev(Event::Unknown(114))));
+        assert!(!study_keep(&ev(Event::Unknown(115))));
+        assert!(study_keep(&ev(Event::Unknown(831))));
+        assert!(study_keep(&ev(Event::DashboardActivated)));
+        assert!(study_keep(&ev(Event::DashboardDeactivated)));
     }
 
     fn parse_rel(cmd: &str) -> (f32, f32) {
