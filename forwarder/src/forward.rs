@@ -500,8 +500,25 @@ fn study_poses(sys: &System, left: Option<TrackedDeviceIndex>,
     };
     let l = left.map(|i| fmt(&poses[i.0 as usize])).unwrap_or_else(|| "n/a".into());
     let r = right.map(|i| fmt(&poses[i.0 as usize])).unwrap_or_else(|| "n/a".into());
+    // The laser's ACTUAL travel direction — the driver's aim axis
+    // (aim_forward: root forward tilted 39.4° down), not the raw root
+    // forward. With R pos + aim, the study log carries the COMPLETE laser
+    // ray, so the laser's position on the dashboard desktop view can be
+    // reconstructed offline (ray ∩ view plane) — the logging tells where
+    // the laser points on the screen, as the user asked.
+    let aim = right
+        .map(|i| {
+            let p = &poses[i.0 as usize];
+            if p.pose_is_valid() {
+                let a = laser::aim_forward(p.device_to_absolute_tracking());
+                format!("aim=({:.3},{:.3},{:.3})", a.0, a.1, a.2)
+            } else {
+                "aim=invalid".to_string()
+            }
+        })
+        .unwrap_or_else(|| "aim=n/a".into());
     let hit = laser_hit.map(|(x, y)| format!("({x:.0},{y:.0})")).unwrap_or("-".into());
-    flog!("[study] t={t_ms} pose hmd={} L={} R={} hit={}", fmt(&poses[0]), l, r, hit);
+    flog!("[study] t={t_ms} pose hmd={} L={} R={} {aim} hit={}", fmt(&poses[0]), l, r, hit);
 }
 
 /// Is the controller pose usable for the direction-only laser mapping?
