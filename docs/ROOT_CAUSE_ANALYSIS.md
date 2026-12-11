@@ -227,3 +227,51 @@ physical mouse drives; our input never moved that pointer (stick-only
 mapping + dead action reads), so every click landed wherever the mouse
 happened to be. Laser mode removes the divergence at the source: the laser
 now *is* the pointer's driver.
+
+## Update 2026-12-10 (test session 16:39–16:44) — the controllers were never connected
+
+The first live test of laser mode produced `laser=invalid×N` from frame 1
+in every forwarder instance. Log forensics establish why — **the Sense
+controllers were not connected over Bluetooth for any of the sessions**:
+
+- Launcher preflight (both 16:40 and 16:41 launches): *"PlayStation VR2
+  Sense Controller (R)/(L): paired but not connected: press its PS button"*
+  — the known session-B trap (the launcher's exit trap BT-disconnects the
+  Sense controllers).
+- Driver log (16:42:40 + 16:43:37 startups): *"Device scan: no Sense left
+  (054c:0e45) or Sense right (054c:0e46): … it isn't connected over
+  Bluetooth"* and *"Hand tracking on (a controller is off)"* — the driver
+  tracked **bare hands** and substituted them into the controller roles.
+  That hand-tracking overlay is what the user saw as the "VR laser".
+- Our forwarder's study poses: HMD invalid in the 16:39–16:41 sessions
+  (headset not worn / tracking not established); controller poses invalid
+  (`Running_OutOfRange`, "pose not valid") in 16:42–16:44. Laser mode was
+  correctly idle — there was no live controller to point.
+- Action values sat at constant small defaults (`ptr=(0.00,0.02)`) and
+  `INPUT CONFIRMED` fired on them — a misleading marker, now fixed (see
+  below). The bindings themselves loaded fine (`[Workshop] Successfully
+  loaded binding file .../bindings_psense.json` — the controller_type fix
+  works).
+
+**Fixes from this audit (all unit-tested):**
+
+1. Startup `preflight:` line — HMD/L/R pose validity + tracking result +
+   connected flag, so an asleep controller is visible in one journal line.
+2. Continuous warning after 10 s of invalid right-controller pose:
+   "Sense controller probably not connected over Bluetooth … press its PS
+   button" (the exact failure mode, named).
+3. Beats carry `trk=R:<result> H:<result>` (ETrackingResult short names).
+4. Laser yaw is now latched: a momentarily invalid head pose no longer
+   kills the mapping (the 16:39 sessions would still fail on invalid
+   *controller* poses — unavoidable — but head-pose flicker no longer does).
+5. Frozen-value detector: action values unchanged 20 s while "active" →
+   explicit warning (would have caught today's stale-data confirmation).
+6. Study logging filters `VREvent_Reserved_0114/0115` (227k noise lines
+   in one session).
+
+**Status:** still NOT live-verified. Next session requirements (journal
+self-diagnoses otherwise): launcher preflight shows both controllers
+connected (press PS buttons if not), headset worn. Expected healthy
+markers: `preflight: ... trk=OK`, `INPUT CONFIRMED` on real input, beats
+with changing `laser=(x,y)`, GNOME cursor following the controller
+direction, clicks landing under it.

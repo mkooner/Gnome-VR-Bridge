@@ -401,6 +401,15 @@ fn study_event(t_ms: u64, ev: &EventInfo) {
         Event::TrackedDeviceUpdated | Event::PropertyChanged(_) => return,
         _ => {}
     }
+    // Reserved IDs — VREvent_Reserved_0114 produced 227k lines in a single
+    // 2026-12-10 session (pure noise). The payload type is runtime-generated,
+    // so filter on the stable Debug rendering of unknown events.
+    if let Event::Unknown(_) = &ev.event {
+        let d = format!("{:?}", ev.event);
+        if d == "Unknown(114)" || d == "Unknown(115)" {
+            return;
+        }
+    }
     let detail = match &ev.event {
         Event::MouseMove(m) | Event::MouseButtonDown(m) | Event::MouseButtonUp(m) => {
             format!("pos=({:.4},{:.4}) btn={}", m.position.0, m.position.1, m.button)
@@ -433,6 +442,22 @@ fn study_poses(sys: &System, left: Option<TrackedDeviceIndex>,
     let r = right.map(|i| fmt(&poses[i.0 as usize])).unwrap_or_else(|| "n/a".into());
     let hit = laser_hit.map(|(x, y)| format!("({x:.0},{y:.0})")).unwrap_or("-".into());
     println!("[study] t={t_ms} pose hmd={} L={} R={} hit={}", fmt(&poses[0]), l, r, hit);
+}
+
+/// Short name for a pose's tracking result. The openvr crate's
+/// `tracking_result()` panics on unrecognized values, so read the raw
+/// discriminant (openvr.h ETrackingResult: 1=Uninitialized, 100/101=
+/// Calibrating, 200=Running_OK, 201=Running_OutOfRange, 300=Fallback).
+fn trk_short(p: &openvr::TrackedDevicePose) -> &'static str {
+    match p.0.eTrackingResult as isize {
+        1 => "uninitialized",
+        100 => "calibrating",
+        101 => "calibrating-out-of-range",
+        200 => "OK",
+        201 => "out-of-range",
+        300 => "fallback-rotation-only",
+        _ => "other",
+    }
 }
 
 /// Extract `screen.phys_w/phys_h` from a daemon status JSON (None when the
@@ -558,6 +583,28 @@ pub fn run_forward() {
     } else {
         println!("[forward] laser mode disabled (GNOME_VR_LASER) — right-stick pointer");
     }
+    // Preflight: controller/headset tracking state, logged once. A sleeping
+    // or unconnected Sense controller shows up here as an invalid pose with
+    // a non-OK tracking result (the 2026-12-10 test sessions failed exactly
+    // this way, silently — hand tracking had substituted the controller
+    // roles while the launcher preflight said "press its PS button").
+    {
+        let poses = sys.device_to_absolute_tracking_pose(TrackingUniverseOrigin::Standing, 0.0);
+        let rep = |i: Option<TrackedDeviceIndex>| -> String {
+            match i.and_then(|ri| poses.get(ri.0 as usize)) {
+                Some(p) => format!("valid={} trk={} connected={}",
+                                   p.pose_is_valid(), trk_short(p), p.device_is_connected()),
+                None => "n/a".into(),
+            }
+        };
+        let hmd = match poses.first() {
+            Some(p) => format!("valid={} trk={}", p.pose_is_valid(), trk_short(p)),
+            None => "n/a".into(),
+        };
+        println!("[forward] preflight: HMD {hmd} | L {} | R {} — trk must be OK; \
+                  if not, press the PS button on the Sense controller(s) and wear the headset",
+                 rep(left), rep(right));
+    }
     let mut fwd = Forwarder::new(cfg);
     let mut last = Instant::now();
     let mut last_beat = Instant::now();
@@ -578,6 +625,16 @@ pub fn run_forward() {
         std::collections::VecDeque::new();
     let mut not_ready = false;
     let mut suppressed = 0u64;
+    // controller/headset tracking diagnostics (2026-12-10 failure mode:
+    // unconnected controllers → invalid poses → laser silently idle)
+    let mut ctl_bad_since: Option<Instant> = None;
+    let mut warned_ctl_untracked = false;
+    let mut trk_r: &'static str = "n/a";
+    let mut trk_h: &'static str = "n/a";
+    // frozen-action-value detection
+    let mut last_sample: Option<actions::ActionSample> = None;
+    let mut stuck_since: Option<Instant> = None;
+    let mut warned_stuck = false;
 
     loop {
         let now = Instant::now();
@@ -612,21 +669,45 @@ pub fn run_forward() {
             let (sw, sh) = screen.unwrap();
             let poses = sys.device_to_absolute_tracking_pose(
                 TrackingUniverseOrigin::Standing, 0.0);
-            let mut hm = None;
-            let mut cm = None;
-            if poses[0].pose_is_valid() {
-                hm = Some(poses[0].device_to_absolute_tracking());
-            }
-            if let Some(ri) = right {
-                if poses[ri.0 as usize].pose_is_valid() {
-                    cm = Some(poses[ri.0 as usize].device_to_absolute_tracking());
+            let hmd_pose = poses.first();
+            let ctl_pose = right.and_then(|ri| poses.get(ri.0 as usize));
+            match ctl_pose {
+                Some(cp) if cp.pose_is_valid() => {
+                    ctl_bad_since = None;
+                    trk_r = trk_short(cp);
+                    trk_h = hmd_pose.map(trk_short).unwrap_or("n/a");
+                    let cm = cp.device_to_absolute_tracking();
+                    // head pose may be momentarily invalid — the latched yaw
+                    // inside LaserPointer keeps the mapping alive (the
+                    // 2026-12-10 sessions failed on exactly this)
+                    let hm = hmd_pose
+                        .filter(|p| p.pose_is_valid())
+                        .map(|p| p.device_to_absolute_tracking());
+                    laser_hit = laser_ptr.step(hm, cm, sw, sh, &laser_cfg);
                 }
-            }
-            match (hm, cm) {
-                (Some(h), Some(c)) => {
-                    laser_hit = laser_ptr.step(&h, &c, sw, sh, &laser_cfg);
+                _ => {
+                    laser_ptr.invalid_streak += 1;
+                    // 2026-12-10 failure mode, made loud: the Sense
+                    // controllers were not connected over Bluetooth (the
+                    // launcher's BT-disconnect-on-exit trap); hand tracking
+                    // silently substituted the controller roles and every
+                    // pose read invalid all session.
+                    if ctl_bad_since.is_none() {
+                        ctl_bad_since = Some(now);
+                    }
+                    trk_r = ctl_pose.map(trk_short).unwrap_or("n/a");
+                    if !warned_ctl_untracked
+                        && ctl_bad_since.map(|t| now.duration_since(t) >= Duration::from_secs(10)) == Some(true)
+                    {
+                        eprintln!("[forward] WARNING: right-controller pose invalid for 10 s \
+                                   (tracking={}) — the Sense controller is probably not \
+                                   connected over Bluetooth. The launcher preflight says \
+                                   'paired but not connected: press its PS button'. Hand \
+                                   tracking may be substituting the controller role. Laser \
+                                   mode is idle until the controller tracks.", trk_r);
+                        warned_ctl_untracked = true;
+                    }
                 }
-                _ => laser_ptr.invalid_streak += 1,
             }
             laser_ptr.reset_smoothing();
         }
@@ -665,6 +746,29 @@ pub fn run_forward() {
                         println!("[forward] INPUT CONFIRMED — physical controller input is \
                                   flowing through the action API");
                         input_confirmed = true;
+                    }
+                    // Frozen-value detector (2026-12-10: with the
+                    // controllers unconnected the actions sat at constant
+                    // defaults — ptr=(0.00,0.02) — and INPUT CONFIRMED
+                    // fired on stale data).
+                    let same = last_sample.map_or(false, |p| actions::sample_identical(s, &p));
+                    if same {
+                        if stuck_since.is_none() {
+                            stuck_since = Some(now);
+                        }
+                        if !warned_stuck
+                            && stuck_since.map(|t| now.duration_since(t) >= Duration::from_secs(20)) == Some(true)
+                            && actions::sample_active(s)
+                        {
+                            eprintln!("[forward] WARNING: action values unchanged for 20 s \
+                                       while active — the read path is likely returning \
+                                       defaults (no live input source: are the controllers \
+                                       connected and awake?)");
+                            warned_stuck = true;
+                        }
+                    } else {
+                        stuck_since = None;
+                        last_sample = Some(*s);
                     }
                 }
                 None => {
@@ -784,17 +888,18 @@ pub fn run_forward() {
                 Some(s) => println!(
                     "[forward] {:>4}s cmds={ncmd} src=actions \
                      trig=({:.2},{:.2}) ptr=({:.2},{:.2}) scr=({:.2},{:.2}) \
-                     click={}/{} pending={} suppressed={} laser={}",
+                     click={}/{} pending={} suppressed={} laser={} trk=R:{} H:{}",
                     last_beat.elapsed().as_secs(), s.trigger_r, s.trigger_l,
                     s.pointer.x, s.pointer.y, s.scroll.x, s.scroll.y,
-                    s.click_r, s.click_l, pending.len(), suppressed, laser_desc),
+                    s.click_r, s.click_l, pending.len(), suppressed, laser_desc,
+                    trk_r, trk_h),
                 None => {
                     let lp = ls.map(|s| s.packet_num).unwrap_or(0);
                     let rp = rs.map(|s| s.packet_num).unwrap_or(0);
                     println!("[forward] {:>4}s cmds={ncmd} packets L={lp} R={rp} \
-                              pending={} suppressed={} laser={}",
+                              pending={} suppressed={} laser={} trk=R:{} H:{}",
                              last_beat.elapsed().as_secs(), pending.len(), suppressed,
-                             laser_desc);
+                             laser_desc, trk_r, trk_h);
                 }
             }
             last_beat = Instant::now();

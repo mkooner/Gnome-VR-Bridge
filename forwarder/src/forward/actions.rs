@@ -186,6 +186,16 @@ pub fn sample_active(s: &ActionSample) -> bool {
         || s.click_r || s.click_l
 }
 
+/// Exact-equality check for frozen-value detection: identical bits mean the
+/// runtime is not updating the actions (no live input source — e.g. the
+/// controllers unconnected while defaults sat at small nonzero values).
+pub fn sample_identical(a: &ActionSample, b: &ActionSample) -> bool {
+    a.pointer.x == b.pointer.x && a.pointer.y == b.pointer.y
+        && a.scroll.x == b.scroll.x && a.scroll.y == b.scroll.y
+        && a.trigger_r == b.trigger_r && a.trigger_l == b.trigger_l
+        && a.click_r == b.click_r && a.click_l == b.click_l
+}
+
 /// Packs a sample into the legacy `ControllerState` layout the mapping
 /// engine consumes: axis0 = stick, axis1.x = trigger pull, button bit 2 =
 /// grip click — the same slots `Config` already assumes (click_axis=1,

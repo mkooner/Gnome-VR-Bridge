@@ -89,26 +89,19 @@ pub fn head_yaw(hmd: &Mat34) -> Option<(f32, f32)> {
 
 /// Pure direction→screen mapping → physical pixels, clamped to the screen.
 ///
-/// `last_yaw` is reused when the head yaw is degenerate (looking straight
-/// up/down); None there means the mapping is undefined and we return None.
-pub fn raw_hit(hmd: &Mat34, ctl: &Mat34, phys_w: f64, phys_h: f64,
-               cfg: &LaserCfg, last_yaw: Option<(f32, f32)>) -> Option<(f64, f64)> {
-    let (_, _, hf, _) = basis(hmd);
+/// `yaw` is the head-yaw reference (x, z) — the caller latches it from the
+/// head pose whenever available, so a momentarily invalid head pose does not
+/// kill the mapping. None means no reference was ever established.
+pub fn raw_hit(yaw: Option<(f32, f32)>, ctl: &Mat34, phys_w: f64, phys_h: f64,
+               cfg: &LaserCfg) -> Option<(f64, f64)> {
     let (_, _, cf, _) = basis(ctl);
 
     // Screen frame: normal = head yaw (vertical reference plane), right =
     // n × world_up, up = world up.
-    let mut yx = hf.0;
-    let mut zy = hf.2;
-    let mut ny = (yx * yx + zy * zy).sqrt();
+    let (yx, zy) = yaw?;
+    let ny = (yx * yx + zy * zy).sqrt();
     if ny < 0.2 {
-        let (lx, lz) = last_yaw?;
-        yx = lx;
-        zy = lz;
-        ny = (yx * yx + zy * zy).sqrt();
-        if ny < 0.2 {
-            return None;
-        }
+        return None;
     }
     let n = (yx as f64 / ny as f64, 0.0f64, zy as f64 / ny as f64); // f64 unit normal
     let r = (-n.2, 0.0f64, n.0);        // n × (0,1,0)
@@ -158,15 +151,21 @@ impl LaserPointer {
         }
     }
 
-    /// Advance one frame. `hmd`/`ctl` are valid OpenVR pose matrices;
-    /// `phys_w`/`phys_h` the screen's physical resolution. Returns the
-    /// value for an `abs` command when one should be sent this frame.
-    pub fn step(&mut self, hmd: &Mat34, ctl: &Mat34, phys_w: f64, phys_h: f64,
-                cfg: &LaserCfg) -> Option<(f64, f64)> {
-        if let Some(y) = head_yaw(hmd) {
-            self.last_yaw = Some(y);
+    /// Advance one frame. `hmd` is the head pose matrix when valid this
+    /// frame (None → reuse the latched yaw reference); `ctl` the controller
+    /// pose (the pointer source — must be valid); `phys_w`/`phys_h` the
+    /// screen's physical resolution. Returns the value for an `abs` command
+    /// when one should be sent this frame.
+    pub fn step(&mut self, hmd: Option<&Mat34>, ctl: &Mat34, phys_w: f64,
+                phys_h: f64, cfg: &LaserCfg) -> Option<(f64, f64)> {
+        // Latch the head yaw whenever the head pose is available; frames
+        // without it (tracking flicker / headset idle) reuse the reference.
+        if let Some(h) = hmd {
+            if let Some(y) = head_yaw(h) {
+                self.last_yaw = Some(y);
+            }
         }
-        let raw = match raw_hit(hmd, ctl, phys_w, phys_h, cfg, self.last_yaw) {
+        let raw = match raw_hit(self.last_yaw, ctl, phys_w, phys_h, cfg) {
             Some(r) => r,
             None => {
                 self.invalid_streak += 1;
@@ -247,94 +246,111 @@ mod tests {
         (rot(f), rot(r))
     }
 
+    /// Yaw reference of a head matrix facing −Z (the common test case).
+    fn yaw_ahead() -> Option<(f32, f32)> {
+        Some((0.0, -1.0))
+    }
+
     const W: f64 = 3840.0;
     const H: f64 = 2160.0;
 
     #[test]
     fn pointing_straight_ahead_maps_to_screen_center() {
         let cfg = LaserCfg::default();
-        let hmd = ident((0.0, 1.6, 0.0));
-        // controller anywhere, facing the same way as the head
         let ctl = ident((0.2, 1.2, -0.3));
-        let (x, y) = raw_hit(&hmd, &ctl, W, H, &cfg, None).unwrap();
+        let (x, y) = raw_hit(yaw_ahead(), &ctl, W, H, &cfg).unwrap();
         assert!((x - W / 2.0).abs() < 1.0, "x={x}");
         assert!((y - H / 2.0).abs() < 1.0, "y={y}");
     }
 
     #[test]
     fn position_does_not_matter_direction_only() {
-        // chest-height vs eye-height hold, same direction → same hit
         let cfg = LaserCfg::default();
-        let hmd = ident((0.0, 1.6, 0.0));
         let low = ident((0.3, 1.0, -0.2));
         let high = ident((0.3, 1.7, -0.2));
-        let a = raw_hit(&hmd, &low, W, H, &cfg, None).unwrap();
-        let b = raw_hit(&hmd, &high, W, H, &cfg, None).unwrap();
+        let a = raw_hit(yaw_ahead(), &low, W, H, &cfg).unwrap();
+        let b = raw_hit(yaw_ahead(), &high, W, H, &cfg).unwrap();
         assert!((a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01);
     }
 
     #[test]
     fn cone_edge_maps_to_screen_edge() {
         let cfg = LaserCfg::default(); // ±40° cone
-        let hmd = ident((0.0, 1.6, 0.0));
         let (f, r) = yaw_frame(40.0); // 40° to the left
         let ctl = mat(r, (0.0, 1.0, 0.0), f, (0.0, 1.4, 0.0));
-        let (x, _y) = raw_hit(&hmd, &ctl, W, H, &cfg, None).unwrap();
+        let (x, _y) = raw_hit(yaw_ahead(), &ctl, W, H, &cfg).unwrap();
         assert!(x.abs() < 2.0, "40° left should land at the left edge, x={x}");
     }
 
     #[test]
     fn pointing_up_maps_toward_top_and_is_clamped() {
         let cfg = LaserCfg::default();
-        let hmd = ident((0.0, 1.6, 0.0));
         // pitch 40° up: vertical cone is ≈25° for 16:9 → beyond the top edge
         let s = 40.0f32.to_radians().sin();
         let c = 40.0f32.to_radians().cos();
         let ctl = mat((1.0, 0.0, 0.0), (0.0, c, s), (0.0, s, -c), (0.0, 1.4, 0.0));
-        let (_x, y) = raw_hit(&hmd, &ctl, W, H, &cfg, None).unwrap();
+        let (_x, y) = raw_hit(yaw_ahead(), &ctl, W, H, &cfg).unwrap();
         assert_eq!(y, 0.0, "y={y}");
     }
 
     #[test]
     fn pointing_down_maps_toward_bottom_and_is_clamped() {
         let cfg = LaserCfg::default();
-        let hmd = ident((0.0, 1.6, 0.0));
         let s = 40.0f32.to_radians().sin();
         let c = 40.0f32.to_radians().cos();
         let ctl = mat((1.0, 0.0, 0.0), (0.0, c, -s), (0.0, -s, -c), (0.0, 1.4, 0.0));
-        let (_x, y) = raw_hit(&hmd, &ctl, W, H, &cfg, None).unwrap();
+        let (_x, y) = raw_hit(yaw_ahead(), &ctl, W, H, &cfg).unwrap();
         assert_eq!(y, H, "y={y}");
     }
 
     #[test]
     fn ray_away_from_plane_returns_none() {
         let cfg = LaserCfg::default();
-        let hmd = ident((0.0, 1.6, 0.0));
         // controller facing +Z (behind the user)
         let ctl = mat((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0), (0.0, 1.4, 0.0));
-        assert!(raw_hit(&hmd, &ctl, W, H, &cfg, None).is_none());
+        assert!(raw_hit(yaw_ahead(), &ctl, W, H, &cfg).is_none());
     }
 
     #[test]
     fn ray_parallel_to_plane_returns_none() {
         let cfg = LaserCfg::default();
-        let hmd = ident((0.0, 1.6, 0.0));
         // controller pointing straight up (parallel to the screen plane)
         let ctl = mat((1.0, 0.0, 0.0), (0.0, 0.0, 1.0), (0.0, 1.0, 0.0), (0.0, 1.4, 0.0));
-        assert!(raw_hit(&hmd, &ctl, W, H, &cfg, None).is_none());
+        assert!(raw_hit(yaw_ahead(), &ctl, W, H, &cfg).is_none());
     }
 
     #[test]
-    fn degenerate_head_yaw_uses_last_good_yaw() {
+    fn no_yaw_reference_returns_none() {
         let cfg = LaserCfg::default();
+        let ctl = ident((0.0, 1.4, 0.0));
+        assert!(raw_hit(None, &ctl, W, H, &cfg).is_none());
+    }
+
+    #[test]
+    fn degenerate_head_yaw_yields_no_reference() {
         // head looking straight down: forward = (0, −1, 0) → yaw undefined
         let hmd_down = mat((1.0, 0.0, 0.0), (0.0, 0.0, 1.0), (0.0, -1.0, 0.0), (0.0, 1.6, 0.0));
         assert!(head_yaw(&hmd_down).is_none());
-        assert!(raw_hit(&hmd_down, &ident((0.0, 1.4, 0.0)), W, H, &cfg, None).is_none());
-        // with a last-known yaw (facing −Z), the mapping still works
-        let (x, y) = raw_hit(&hmd_down, &ident((0.0, 1.4, 0.0)), W, H, &cfg,
-                             Some((0.0, -1.0))).unwrap();
-        assert!((x - W / 2.0).abs() < 1.0 && (y - H / 2.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn yaw_latch_survives_invalid_head_frames() {
+        // 2026-12-10 session lesson: the head pose can be momentarily
+        // invalid while the controller is live — the latched yaw must keep
+        // the mapping working instead of killing it.
+        let mut lp = LaserPointer::new();
+        let cfg = LaserCfg { smooth_alpha: 1.0, deadband_px: 0.0, ..Default::default() };
+        let hmd = ident((0.0, 1.6, 0.0));
+        let ctl = ident((0.2, 1.4, -0.3));
+        assert!(lp.step(Some(&hmd), &ctl, W, H, &cfg).is_some());
+        let sent = lp.last_sent.unwrap();
+        // head pose unavailable this frame (None) — latched yaw still maps
+        let out = lp.step(None, &ctl, W, H, &cfg);
+        // same direction, smoothing off, deadband off → same position;
+        // deadband 0.0 means "send everything", so Some at the same spot
+        assert!(out.is_some());
+        let (ox, oy) = out.unwrap();
+        assert!((ox - sent.0).abs() < 0.01 && (oy - sent.1).abs() < 0.01);
     }
 
     #[test]
@@ -354,13 +370,14 @@ mod tests {
         let cfg = LaserCfg::default();
         let (f, _) = yaw_frame(60.0);
         let hmd = mat((0.0, 0.0, -1.0), (0.0, 1.0, 0.0), f, (0.0, 1.6, 0.0));
+        let yaw = head_yaw(&hmd);
         let ctl = ident((0.0, 1.4, 0.0)); // facing −Z
-        let (x, _y) = raw_hit(&hmd, &ctl, W, H, &cfg, None).unwrap();
+        let (x, _y) = raw_hit(yaw, &ctl, W, H, &cfg).unwrap();
         assert!((x - W).abs() < 2.0, "x={x}");
         // at exactly 90° the direction is parallel to the plane → None
         let (f90, _) = yaw_frame(90.0);
         let hmd90 = mat((0.0, 0.0, -1.0), (0.0, 1.0, 0.0), f90, (0.0, 1.6, 0.0));
-        assert!(raw_hit(&hmd90, &ctl, W, H, &cfg, None).is_none());
+        assert!(raw_hit(head_yaw(&hmd90), &ctl, W, H, &cfg).is_none());
     }
 
     #[test]
@@ -373,15 +390,15 @@ mod tests {
         let ctl_b = mat(r, (0.0, 1.0, 0.0), f, (0.2, 1.4, -0.3));
 
         // first hit always sends (no stale position to compare against)
-        assert!(lp.step(&hmd, &ctl_a, W, H, &cfg).is_some());
+        assert!(lp.step(Some(&hmd), &ctl_a, W, H, &cfg).is_some());
         let sent = lp.last_sent.unwrap();
         // identical frame again → within deadband → no command
-        assert!(lp.step(&hmd, &ctl_a, W, H, &cfg).is_none());
+        assert!(lp.step(Some(&hmd), &ctl_a, W, H, &cfg).is_none());
         // moved > deadband → command
-        let out = lp.step(&hmd, &ctl_b, W, H, &cfg).unwrap();
+        let out = lp.step(Some(&hmd), &ctl_b, W, H, &cfg).unwrap();
         assert!((out.0 - sent.0).abs() > 1.5 || (out.1 - sent.1).abs() > 1.5);
         // smoothing: emitted x stays between the old and the new raw hit
-        let raw_b = raw_hit(&hmd, &ctl_b, W, H, &cfg, lp.last_yaw).unwrap();
+        let raw_b = raw_hit(lp.last_yaw, &ctl_b, W, H, &cfg).unwrap();
         let lo = sent.0.min(raw_b.0);
         let hi = sent.0.max(raw_b.0);
         assert!(out.0 >= lo - 0.01 && out.0 <= hi + 0.01, "EMA out of bounds");
@@ -394,13 +411,13 @@ mod tests {
         let hmd = ident((0.0, 1.6, 0.0));
         let good = ident((0.2, 1.4, -0.3));
         let away = mat((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0), (0.0, 1.4, 0.0));
-        assert!(lp.step(&hmd, &good, W, H, &cfg).is_some());
-        assert!(lp.step(&hmd, &away, W, H, &cfg).is_none()); // pointing away
+        assert!(lp.step(Some(&hmd), &good, W, H, &cfg).is_some());
+        assert!(lp.step(Some(&hmd), &away, W, H, &cfg).is_none()); // pointing away
         assert_eq!(lp.invalid_streak, 1);
         lp.reset_smoothing();
         assert!(lp.smoothed.is_some()); // streak ≤ 30: keep smoothing state
         for _ in 0..40 {
-            lp.step(&hmd, &away, W, H, &cfg);
+            lp.step(Some(&hmd), &away, W, H, &cfg);
         }
         lp.reset_smoothing();
         assert!(lp.smoothed.is_none()); // long loss: forget, snap on re-acquire
@@ -413,12 +430,11 @@ mod tests {
         // scales with aspect, so one degree maps to equal physical size on
         // both axes (no stretching).
         let cfg = LaserCfg::default();
-        let hmd = ident((0.0, 1.6, 0.0));
         let s = 20.0f32.to_radians().sin();
         let c = 20.0f32.to_radians().cos();
         let ctl = mat((1.0, 0.0, 0.0), (0.0, c, s), (0.0, s, -c), (0.0, 1.4, 0.0));
-        let (_, y169) = raw_hit(&hmd, &ctl, 3840.0, 2160.0, &cfg, None).unwrap();
-        let (_, y43) = raw_hit(&hmd, &ctl, 3840.0, 2880.0, &cfg, None).unwrap();
+        let (_, y169) = raw_hit(yaw_ahead(), &ctl, 3840.0, 2160.0, &cfg).unwrap();
+        let (_, y43) = raw_hit(yaw_ahead(), &ctl, 3840.0, 2880.0, &cfg).unwrap();
         let d169 = (2160.0 / 2.0 - y169).abs();
         let d43 = (2880.0 / 2.0 - y43).abs();
         assert!((d169 - d43).abs() < 1.0,
