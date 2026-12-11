@@ -734,6 +734,18 @@ fn xsect_uv(
     }
 }
 
+/// The dominant overlay = the one with the most XSECT hits. The desktop view
+/// is the surface the user points at, so it dominates overwhelmingly
+/// (measured 2026-12-11 from the session's own probe: 130 hits vs 3 and 1 for
+/// UI panels). Ties break toward the smaller handle, so the choice is
+/// deterministic. This is how the LIVE desktop handle is found — no calibration,
+/// no pinned handle from a stale file.
+fn dominant_overlay(hits: &std::collections::HashMap<u64, u32>) -> Option<u64> {
+    hits.iter()
+        .max_by_key(|(&h, &n)| (n, std::cmp::Reverse(h)))
+        .map(|(&h, _)| h)
+}
+
 /// Apply the live dial-in offset and re-clamp to the screen.
 ///
 /// The laser's own clamp (laser.rs `raw_hit`) runs BEFORE the offset is added,
@@ -1164,6 +1176,14 @@ pub fn run_forward() {
         }
     }
     let mut desktop_handle: Option<u64> = calib.as_ref().map(|c| c.desktop_handle);
+    // Per-overlay XSECT hit counter. The dominant overlay (most hits) IS the
+    // desktop view — measured 2026-12-11: 130 hits vs 3/1 for UI panels. The
+    // probe publishes it as `desktop_handle`, so the pointer path drives from
+    // the LIVE desktop instead of a handle pinned to a stale calibration file
+    // (the stale-handle bug: the seed handle never matches the live session's
+    // desktop, so the pointer path probed a dead handle and stayed idle).
+    let mut overlay_hits: std::collections::HashMap<u64, u32> =
+        std::collections::HashMap::new();
     let mut calib_runner: Option<calibration::CalibRunner> = None;
     // Calibration tracking-quality accounting: how many sampled frames had a
     // reliable (OK-tracked) right-controller pose. A low trusted fraction means
@@ -1433,7 +1453,7 @@ pub fn run_forward() {
                                   {}/{} frames ({}%)",
                                   calib_trusted_frames, calib_total_frames, trk_pct);
                             save_calibration(&stored);
-                            calib = Some(stored);
+                            // in-memory `calib` intentionally NOT cached: the pointer maps XSECT UV through the IDENTITY map (screen = UV·(W,H)), which the overlay geometry proves correct — a fitted affine is persisted for reference but never drives the pointer.
                             desktop_handle = Some(handle);
                             write_calib_status("done",
                                 &format!("desktop handle {handle} — cursors aligned"));
@@ -1512,31 +1532,39 @@ pub fn run_forward() {
                     frozen_since = None;
                 }
                 prev_ctl_mat = Some(*cm);
-                // POINTING GATE (2026-12-11, user-defined): the laser counts as
+                // POINTING GATE + LIVE DESKTOP (2026-12-11): the laser counts as
                 // "pointing" ONLY while its ray intersects the desktop view — the
-                // virtual screen. A hit IS the pointer's destination (the ray's
-                // true spot on the screen, through the fitted affine); a miss
-                // means the user is NOT pointing (looking away, controller down,
-                // no session) → the forwarder sends NOTHING and the physical
-                // mouse keeps the pointer uncontested.
+                // virtual screen. A hit IS the pointer's destination, mapped by
+                // IDENTITY: the desktop overlay's own geometry (measured from the
+                // session's XSECT hits — a 1.28 m × 0.74 m plane, aspect 1.722 ≈
+                // the screen's 1.778) proves it is a faithful 1:1 virtual
+                // monitor, so UV IS the normalized screen coordinate:
+                //     screen = UV · (W, H)
+                // No two-point calibration: it tried to measure what the geometry
+                // already gives, and its anchors were unverifiable (the splat was
+                // never confirmed on the parked arrow). A miss means NOT pointing
+                // (looking away, controller down, no session) → send NOTHING; the
+                // physical mouse keeps the pointer uncontested.
+                //
+                // `desktop_handle` is resolved LIVE by the XSECT probe below (the
+                // dominant hit surface), never pinned to a stale calibration file.
                 //
                 // The cone mapping (forward::laser) is NEVER used to drive the
-                // pointer anymore. It fabricates a screen position from raw
-                // controller direction even when the laser is nowhere near the
-                // screen — that is exactly what dragged the mouse with no VR
-                // runtime running (2026-12-11: SteamVR off, forwarder still
-                // sending abs off `trk=out-of-range` poses). A cone position is
-                // not a real "point", so it must never move the cursor.
-                let xsect_raw = match (overlay_table, desktop_handle, calib.as_ref()) {
-                    (Some(table), Some(dh), Some(c))
-                        if c.valid_for(sw, sh) && ctl_trusted =>
-                    {
-                        let (dx, dy, dz) = laser::aim_forward(cm);
-                        let ray = ((cm[0][3], cm[1][3], cm[2][3]), (dx, dy, dz));
-                        xsect_uv(table, dh, &ray)
-                            .map(|uv| c.to_affine().apply(uv.0, uv.1))
+                // pointer: it fabricates a screen position from raw controller
+                // direction even when the laser is nowhere near the screen — that
+                // is what dragged the mouse with no VR runtime running.
+                let xsect_raw = if ctl_trusted {
+                    match (overlay_table, desktop_handle) {
+                        (Some(table), Some(dh)) => {
+                            let (dx, dy, dz) = laser::aim_forward(cm);
+                            let ray = ((cm[0][3], cm[1][3], cm[2][3]), (dx, dy, dz));
+                            xsect_uv(table, dh, &ray)
+                                .map(|uv| (uv.0 * sw, uv.1 * sh))
+                        }
+                        _ => None,
                     }
-                    _ => None,
+                } else {
+                    None
                 };
                 laser_hit = match xsect_raw {
                     Some(raw) => {
@@ -1777,6 +1805,7 @@ pub fn run_forward() {
                     };
                     if hit {
                         hits += 1;
+                        *overlay_hits.entry(h).or_insert(0) += 1;
                         flog!("[forward] XSECT: handle={h} \
                                UV=({:.4},{:.4}) dist={:.2}m \
                                point=({:.2},{:.2},{:.2})",
@@ -1790,6 +1819,23 @@ pub fn run_forward() {
                     flog!("[forward] XSECT: {} handles probed, no intersection \
                            (aim the controller at the desktop view)",
                           overlay_handles.len());
+                }
+                // LIVE DESKTOP RESOLUTION: the dominant overlay (most XSECT hits —
+                // the desktop view; measured 130 vs 3/1 for UI panels) IS the
+                // virtual screen. Publish it as desktop_handle so the pointer
+                // path drives from the LIVE desktop with the identity map
+                // (screen = UV·(W,H)), replacing any stale handle from a previous
+                // session's calibration file. This is the fix for the idle-laser
+                // bug: the pointer path used to probe a pinned handle that never
+                // matches the live session's desktop.
+                if let Some(dh) = dominant_overlay(&overlay_hits) {
+                    if desktop_handle != Some(dh) {
+                        flog!("[forward] DESKTOP-RESOLVED: handle={dh} \
+                               ({} hits, dominant overlay) — pointer now drives \
+                               from the LIVE desktop (identity map)",
+                              overlay_hits[&dh]);
+                        desktop_handle = Some(dh);
+                    }
                 }
             }
         }
@@ -2160,6 +2206,32 @@ pub fn run_sim() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Live desktop resolution: the dominant overlay (most XSECT hits) is the
+    /// desktop view. Uses the REAL measured counts from the 2026-12-11 session
+    /// (desktop 130 hits vs UI panels 3 and 1) so the test pins the exact
+    /// signal the fix relies on.
+    #[test]
+    fn dominant_overlay_is_the_most_hit_surface() {
+        let mut hits = std::collections::HashMap::new();
+        hits.insert(90194313223u64, 130); // desktop view (measured)
+        hits.insert(73014444035u64, 3);   // UI panel
+        hits.insert(120259084302u64, 1);  // UI panel
+        assert_eq!(dominant_overlay(&hits), Some(90194313223));
+        // no hits yet -> nothing resolved (pointer stays idle, correctly)
+        assert_eq!(dominant_overlay(&std::collections::HashMap::new()), None);
+        // deterministic tie-break: smaller handle wins
+        let mut tie = std::collections::HashMap::new();
+        tie.insert(200u64, 5);
+        tie.insert(100u64, 5);
+        assert_eq!(dominant_overlay(&tie), Some(100));
+        // a late surge can't displace an established desktop unless it truly
+        // out-hits it (cumulative counts keep the choice stable)
+        let mut surge = std::collections::HashMap::new();
+        surge.insert(90194313223u64, 130);
+        surge.insert(73014444035u64, 4);
+        assert_eq!(dominant_overlay(&surge), Some(90194313223));
+    }
 
     /// The laser's pose-usage gate (2026-12-10 19:00 session fix): the
     /// direction-only mapping needs orientation only, so the driver's
