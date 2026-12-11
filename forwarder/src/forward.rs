@@ -752,6 +752,20 @@ fn controller_ray(
     Some(((cm[0][3], cm[1][3], cm[2][3]), (dx, dy, dz)))
 }
 
+/// Apply the live dial-in offset and re-clamp to the screen.
+///
+/// The laser's own clamp (laser.rs `raw_hit`) runs BEFORE the offset is added,
+/// so an offset can push the position off-screen. Mutter DISCARDS `abs` events
+/// at/above the screen max (only values < W/< H apply), so an unclamped offset
+/// freezes the pointer: the 2026-12-11 log shows offset (361,500) on a clamped
+/// corner (3071,1727) → abs (3432,2227) → dropped → the arrow stuck mid-screen
+/// and the reachable area shrank. Re-clamping here makes the MONITOR EDGE the
+/// only boundary — the pointer slides along the edge instead of freezing, so
+/// "the mouse is never restricted by our movements, only the monitor stops it".
+fn offset_clamp(x: f64, y: f64, ox: f64, oy: f64, w: f64, h: f64) -> (f64, f64) {
+    ((x + ox).clamp(0.0, w - 1.0), (y + oy).clamp(0.0, h - 1.0))
+}
+
 // ---------------------------------------------------------------- live mode
 
 /// `vr-forward forward` — read the live SteamVR controller state and forward
@@ -834,10 +848,18 @@ pub fn run_forward() {
         right = sys.tracked_device_index_for_controller_role(TrackedControllerRole::RightHand);
     }
     if left.is_none() && right.is_none() {
-        flog!("vr-forward: no controller roles found.");
-        flog!("-> The driver may expose input only via the action API;");
-        flog!("   run `vr-forward probe` and see docs/PSVR2_INPUT_SURFACE.md §5.");
-        std::process::exit(1);
+        // No controller role yet — headset off / controller idle / driver slow.
+        // Do NOT exit(1): the daemon respawns us and counts each exit as a
+        // STARTUP failure, giving up after 10 (~5 min) until the SteamVR
+        // runtime restarts. So a user who simply sets the headset down would
+        // lose the bridge entirely (2026-12-11: headset-off at forwarder start
+        // hit this exit and looped toward give-up). Instead proceed into the
+        // main loop with no roles: it re-resolves controller roles every second
+        // (the 2026-12-10 recovery path), so the laser/pointer activate the
+        // instant the controller reconnects — no SteamVR restart needed.
+        flog!("[forward] no controller roles yet (headset off?) — entering the main \
+              loop anyway; roles re-resolve every second and the laser activates when \
+              the controller reconnects");
     }
 
     flog!("[forward] bridge ready; controllers left={left:?} right={right:?}");
@@ -1284,6 +1306,13 @@ pub fn run_forward() {
                 }
                 calibration::CalibStep::Sampling => {}
                 calibration::CalibStep::Complete(result) => {
+                    // Capture the anchor diagnostics BEFORE dropping the runner:
+                    // the calibration's own XSECT hits are logged nowhere else,
+                    // and without these a "no plausible fit" cannot be traced to
+                    // the UV data that produced it (2026-12-11).
+                    let diag = calib_runner.as_ref()
+                        .map(|r| r.diagnostics())
+                        .unwrap_or_default();
                     calib_runner = None;
                     match result {
                         Some((handle, affine)) => {
@@ -1294,6 +1323,7 @@ pub fn run_forward() {
                                   sx={:.1} sy={:.1} tx={:.1} ty={:.1} — XSECT now drives \
                                   the pointer (cone mapping = fallback)",
                                   affine.sx, affine.sy, affine.tx, affine.ty);
+                            flog!("[forward] CALIB-DIAG: {diag}");
                             save_calibration(&stored);
                             calib = Some(stored);
                             desktop_handle = Some(handle);
@@ -1303,6 +1333,7 @@ pub fn run_forward() {
                         None => {
                             flog!("[forward] CALIB-FAILED: no plausible desktop-overlay \
                                   fit — hold the laser steadier on the arrow and retry");
+                            flog!("[forward] CALIB-DIAG: {diag}");
                             write_calib_status("failed",
                                 "no plausible fit — retry, holding steadier");
                         }
@@ -1372,11 +1403,11 @@ pub fn run_forward() {
                         laser_ptr.step_calls += 1;
                         laser_ptr
                             .feed_raw(raw, &laser_cfg)
-                            .map(|(x, y)| (x + ctl_ox, y + ctl_oy))
+                            .map(|(x, y)| offset_clamp(x, y, ctl_ox, ctl_oy, sw, sh))
                     }
                     None => laser_ptr
                         .step(hm, cm, sw, sh, &laser_cfg)
-                        .map(|(x, y)| (x + ctl_ox, y + ctl_oy)),
+                        .map(|(x, y)| offset_clamp(x, y, ctl_ox, ctl_oy, sw, sh)),
                 };
                 // Offset dial-in changed → force an immediate re-emit so the
                 // arrow responds in real time. Without this the deadband would
@@ -1388,10 +1419,10 @@ pub fn run_forward() {
                 if (ctl_ox, ctl_oy) != prev_offset {
                     prev_offset = (ctl_ox, ctl_oy);
                     if let Some(s) = laser_ptr.force_emit() {
-                        laser_hit = Some((s.0 + ctl_ox, s.1 + ctl_oy));
+                        let (cx, cy) = offset_clamp(s.0, s.1, ctl_ox, ctl_oy, sw, sh);
+                        laser_hit = Some((cx, cy));
                         flog!("[forward] OFFSET-CHANGE → ({ctl_ox:.1},{ctl_oy:.1}): \
-                               forced abs ({:.0},{:.0}) — arrow stepped in real time",
-                              s.0 + ctl_ox, s.1 + ctl_oy);
+                               forced abs ({cx:.0},{cy:.0}) — arrow stepped in real time");
                     }
                 }
             } else {
@@ -1946,6 +1977,27 @@ mod tests {
         // garbage / empty → all defaults
         assert_eq!(parse_laser_control(""), (0.0, 0.0, false, false));
         assert_eq!(parse_laser_control("not json"), (0.0, 0.0, false, false));
+    }
+
+    /// The dial-in offset is applied AFTER the laser's internal clamp, so it
+    /// must be re-clamped to the screen. Regression for the 2026-12-11 freeze:
+    /// offset (361,500) on a clamped corner (3071,1727) produced abs (3432,
+    /// 2227) — off-screen, so Mutter DISCARDED it and the pointer stuck. The
+    /// monitor edge must be the only boundary (pointer slides along it).
+    #[test]
+    fn offset_clamp_keeps_pointer_on_screen() {
+        let (w, h) = (3072.0, 1728.0); // logical px, matches the live screen
+        // The exact frozen case from the log: corner + large offset.
+        assert_eq!(offset_clamp(3071.0, 1727.0, 361.0, 500.0, w, h),
+                   (3071.0, 1727.0), "off-screen offset must clamp to the edge");
+        // Negative offset past the top-left clamps to 0, not negative.
+        assert_eq!(offset_clamp(0.0, 0.0, -500.0, -800.0, w, h), (0.0, 0.0));
+        // In-range offset passes through untouched (no clamp side effects).
+        assert_eq!(offset_clamp(1000.0, 500.0, 10.0, 20.0, w, h), (1010.0, 520.0));
+        // Max is EXCLUSIVE-of-the-max convention: W-1 / H-1 are the last valid.
+        assert_eq!(offset_clamp(3071.0, 1727.0, 0.0, 0.0, w, h), (3071.0, 1727.0));
+        assert_eq!(offset_clamp(3000.0, 1700.0, 100.0, 100.0, w, h),
+                   (3071.0, 1727.0), "clamps to W-1/H-1, never W/H");
     }
 
     /// The study noise filter must drop frame-rate noise + reserved events

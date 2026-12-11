@@ -293,6 +293,22 @@ impl AnchorAccum {
         v
     }
 
+    /// Journal diagnostic: EVERY hit handle (no min_hits filter) with its hit
+    /// count + mean UV, sorted by hits descending. Lets the journal show which
+    /// surfaces the aim ray actually crossed at this anchor and whether their
+    /// UVs separate between anchors (the desktop does; a near stationary
+    /// surface does not). 2026-12-11: the calibration's own hits were never
+    /// logged, so a "no plausible fit" could not be traced.
+    pub fn diag_summary(&self) -> Vec<(u64, u32, (f64, f64))> {
+        let mut v: Vec<(u64, u32, (f64, f64))> = self
+            .hits
+            .iter()
+            .filter_map(|(&h, &n)| self.mean_uv(h).map(|uv| (h, n, uv)))
+            .collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1));
+        v
+    }
+
     #[allow(dead_code)] // diagnostic; exercised by tests
     pub fn frames(&self) -> u32 {
         self.frames
@@ -466,6 +482,27 @@ impl CalibRunner {
         } else {
             CalibStep::Sampling
         }
+    }
+
+    /// Journal diagnostic: per-anchor hit summaries + the anchor screen points
+    /// + the fitted scale each anchor pair implies. Printed on Complete so a
+    /// "no plausible fit" can be traced to the actual UV data (2026-12-11 the
+    /// calibration's own hits were never logged, leaving failures untraceable).
+    pub fn diagnostics(&self) -> String {
+        let fmt = |acc: &AnchorAccum| -> String {
+            let s = acc.diag_summary();
+            if s.is_empty() {
+                return "no hits".to_string();
+            }
+            s.iter()
+                .map(|(h, n, uv)| format!("{h}: {n} hits uv=({:.3},{:.3})", uv.0, uv.1))
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+        format!(
+            "anchor1 [{}] → ({:.0},{:.0})  ||  anchor2 [{}] → ({:.0},{:.0})",
+            fmt(&self.acc[0]), self.anchors[0].0, self.anchors[0].1,
+            fmt(&self.acc[1]), self.anchors[1].0, self.anchors[1].1)
     }
 }
 
@@ -761,5 +798,34 @@ mod tests {
         }
         assert!(result.is_some(), "completed (failed) rather than hanging");
         assert!(result.unwrap().is_none(), "no candidate → None");
+    }
+
+    /// The journal diagnostic must expose each anchor's hit handles + mean UVs
+    /// so a "no plausible fit" can be traced to the actual data (2026-12-11:
+    /// the calibration's own XSECT hits were logged nowhere, leaving the failure
+    /// untraceable). Reproduces that case: a stationary near surface hit at
+    /// nearly the same UV at both anchors → degenerate fit → None.
+    #[test]
+    fn diagnostics_expose_anchor_hits_and_uvs() {
+        let anchors = [(0.30 * W, 0.30 * H), (0.70 * W, 0.70 * H)];
+        let cfg = CalibCfg { max_window: std::time::Duration::from_millis(500), ..Default::default() };
+        let mut runner = CalibRunner::new(anchors, (W, H), cfg);
+        let mut t = std::time::Instant::now();
+        let dt = std::time::Duration::from_millis(10);
+        let mut diag = String::new();
+        for _ in 0..500 {
+            t += dt;
+            // stationary surface: same UV every frame (the 2026-12-11 case)
+            let step = runner.feed(&[(51539607559, (0.488, 0.292))], t);
+            if let CalibStep::Complete(_) = step {
+                diag = runner.diagnostics();
+                break;
+            }
+        }
+        assert!(!diag.is_empty(), "diagnostics produced");
+        assert!(diag.contains("51539607559"), "handle listed: {diag}");
+        assert!(diag.contains("0.488"), "mean UV listed: {diag}");
+        assert!(diag.contains("anchor1") && diag.contains("anchor2"),
+                "both anchors labelled: {diag}");
     }
 }
