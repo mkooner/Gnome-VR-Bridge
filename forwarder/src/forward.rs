@@ -1434,6 +1434,20 @@ pub fn run_forward() {
             // direction-only mapping never uses the position, and the
             // driver's fallback keeps a live IMU orientation)
             let ctl_ok = ctl_pose.map(laser_pose_usable).unwrap_or(false);
+            // XSECT needs the controller's absolute POSITION (the ray origin),
+            // which is only reliable when tracking is Running_OK. The cone
+            // below is direction-only and tolerates fallback-rotation-only, but
+            // a fallback/out-of-range POSITION would make the XSECT ray hit the
+            // desktop at a garbage UV → the cursor jumps. So XSECT is gated on
+            // OK tracking and falls back to the (robust) cone otherwise.
+            // 2026-12-11: tracking was OK only ~46% of the session; without
+            // this gate the calibrated pointer would be garbage the rest.
+            let ctl_trusted = ctl_pose
+                .map(|p| {
+                    p.pose_is_valid()
+                        && tracking_reliable_for_xsect(p.0.eTrackingResult as isize)
+                })
+                .unwrap_or(false);
             if let Some(cp) = ctl_pose.filter(|_| ctl_ok) {
                 ctl_bad_since = None;
                 let cm = cp.device_to_absolute_tracking();
@@ -1471,7 +1485,9 @@ pub fn run_forward() {
                 // The live dial-in offset (extension laser-control.json) is
                 // applied last in both cases (fine-tune on top).
                 let xsect_raw = match (overlay_table, desktop_handle, calib.as_ref()) {
-                    (Some(table), Some(dh), Some(c)) if c.valid_for(sw, sh) => {
+                    (Some(table), Some(dh), Some(c))
+                        if c.valid_for(sw, sh) && ctl_trusted =>
+                    {
                         let (dx, dy, dz) = laser::aim_forward(cm);
                         let ray = ((cm[0][3], cm[1][3], cm[2][3]), (dx, dy, dz));
                         xsect_uv(table, dh, &ray)
