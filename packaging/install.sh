@@ -72,6 +72,31 @@ rm -rf "$EXT_DST"   # also removes a dev symlink if present
 cp -r "$ROOT/extension" "$EXT_DST"
 echo "-- installed extension → $EXT_DST"
 
+# -- 2b. standalone calibration app + app-grid launcher --
+# The offset / hide-cursor / calibrate controls were REMOVED from the shell
+# panel menu: a PopupMenuItem closes the moment it is activated, so a slider
+# you must drag or a calibration you must watch is unusable there. They live
+# in this standalone GTK4 app instead — run it from the app grid ("VR Bridge
+# Calibration") or `gjs $EXT_DST/calibration-app.js`. It talks to the bridge
+# through the same laser-control.json / calibration-status.json files.
+cp "$ROOT/app/calibration-app.js" "$EXT_DST/calibration-app.js"
+chmod +x "$EXT_DST/calibration-app.js"
+DESKTOP_DIR="$HOME/.local/share/applications"
+mkdir -p "$DESKTOP_DIR"
+cat > "$DESKTOP_DIR/gnome-vr-bridge-calibrate.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=VR Bridge Calibration
+GenericName=Laser Calibration
+Comment=Calibrate the VR laser to the GNOME cursor, tune offsets, hide the VR cursor
+Exec=gjs $EXT_DST/calibration-app.js
+Icon=$EXT_DST/icons/bridge-symbolic.svg
+Terminal=false
+Categories=Utility;
+Keywords=vr;calibration;laser;pointer;
+EOF
+echo "-- installed calibration app + app-grid launcher"
+
 # -- 3. auto-enable the extension at next login --
 CUR=$(gsettings get org.gnome.shell enabled-extensions)
 if ! grep -q "$UUID" <<< "$CUR"; then
