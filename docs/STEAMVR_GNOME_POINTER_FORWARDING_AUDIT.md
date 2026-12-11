@@ -40,7 +40,7 @@ Read from the complete journal (16,473 lines) + driver/SteamVR logs:
 16:41:28.040  "hand tracking on (a controller is off)"
 16:41:30      MY FORWARDER STARTS — one-shot role query → left=1, right=2
 16:41:30.294  "left controller connected after the start: Sense Controller (L)
-               (88:03:4C:C1:17:6F), added"
+               (88:03:4C:XX:XX:XX (redacted)), added"
 16:41:30.298  "hand tracking off (both controllers are on)"
 16:41:30.308  "left controller added to SteamVR after the start"
 16:41:30.319  "right controller added to SteamVR after the start"
