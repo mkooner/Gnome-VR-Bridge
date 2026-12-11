@@ -21,7 +21,7 @@ Checks:
 """
 import sys, math, re
 
-T0_FILE, SAMPLES, LOG, CLICKS_BEFORE, CLICKS_AFTER = sys.argv[1:6]
+T0_FILE, SAMPLES, LOG, CLICKS_BEFORE, BUTTONS_BEFORE, CLICKS_AFTER, BUTTONS_AFTER = sys.argv[1:8]
 
 # ---- mirror of the mock's scripted aim (tests/mock-vrclient/src/sim.rs) ----
 def aim_deg(t):
@@ -145,12 +145,22 @@ if mid:
 # 5. click + live-loop Y variation
 print("\n=== click + live-loop evidence ===")
 try:
-    delta = int(CLICKS_AFTER) - int(CLICKS_BEFORE)
+    d_clicks = int(CLICKS_AFTER) - int(CLICKS_BEFORE)
+    d_buttons = int(BUTTONS_AFTER) - int(BUTTONS_BEFORE)
 except ValueError:
-    delta = -1
-ok = delta >= 1
+    d_clicks = d_buttons = -1
+# Exact button signature of the scripted session:
+#   R2 analog tap (33.5-33.9 s) -> "button down left" + "button up left"
+#   = held-button primitives -> stats.buttons +2 (tap = click at app level)
+#   R1/L1 grips NOT pressed -> no atomic "click right" -> stats.clicks +0.
+# Any other signature means button conflation (the first mock run fired
+# click_r/click_l from the trigger pulse: +2 atomic clicks, +0 buttons).
+ok = d_buttons == 2 and d_clicks == 0
 fails += 0 if ok else 1
-print(f"  daemon clicks during trigger pulse: +{delta}  {'PASS' if ok else 'FAIL'}")
+print(f"  daemon buttons (press+release) during trigger pulse: +{d_buttons} (expected 2)  "
+      f"{'PASS' if d_buttons == 2 else 'FAIL'}")
+print(f"  daemon atomic clicks (R1/L1 not pressed):            +{d_clicks} (expected 0)  "
+      f"{'PASS' if d_clicks == 0 else 'FAIL'}")
 ys = [int(v) for v in re.findall(r"laser=\(\d+,(\d+)\)", log)]
 xs = [int(v) for v in re.findall(r"laser=\((\d+),\d+\)", log)]
 ok = len(ys) >= 3 and (max(ys) - min(ys)) >= 200 and (max(xs) - min(xs)) >= 200

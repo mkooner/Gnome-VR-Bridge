@@ -46,6 +46,20 @@ pub fn trigger_r(t: f32) -> f32 {
     }
 }
 
+/// R1/L1 grip buttons (the DIGITAL click_r/click_l actions' sources —
+/// bindings: click_r ← /user/hand/right/input/r1, click_l ← l1). NOT the
+/// trigger: conflating them double-fired clicks in the first simulation
+/// run (analog tap → left-click AND grip edge → right-click = +2). No
+/// grip presses in the scripted session: a trigger pulse must yield
+/// exactly one click.
+pub fn grip_r(_t: f32) -> f32 {
+    0.0
+}
+
+pub fn grip_l(_t: f32) -> f32 {
+    0.0
+}
+
 /// Right-controller role index: flips 2 → 3 at t = 3 s (proves the
 /// forwarder's per-second role re-resolution in the live loop).
 pub fn right_index(t: f32) -> u32 {
@@ -132,6 +146,81 @@ pub unsafe fn fill_poses(arr: *mut sys::TrackedDevicePose_t, count: u32) {
                 ok(p);
             }
             _ => {}
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Pins the phase script against tests/vr-sim-analysis.py's aim_deg
+    /// mirror — the continuous audit only means something if both sides
+    /// encode the SAME trajectory. Change one, change both.
+    #[test]
+    fn aim_phases_pinned() {
+        let cases: [(f32, f32, f32); 14] = [
+            (0.5, 0.0, 0.0),    // center hold
+            (3.9, 0.0, 0.0),
+            (4.0, 0.0, 0.0),    // horizontal sweep start (sin 0)
+            (5.5, 25.0, 0.0),   // sweep peak
+            (10.0, 0.0, 0.0),   // vertical sweep start
+            (11.5, 0.0, 20.0),  // vertical peak
+            (16.0, 0.0, 18.0),  // circle start (sin 0, cos 1)
+            (23.0, -20.0, 15.0),  // diagonal upper-left hold
+            (25.0, 20.0, -15.0),  // diagonal lower-right hold
+            (27.0, 0.0, 24.0),    // near top edge
+            (28.0, 0.0, -24.0),   // near bottom edge
+            (30.0, 45.0, 0.0),    // beyond right cone
+            (31.0, -45.0, 0.0),   // beyond left cone
+            (34.0, 0.0, 0.0),    // center recovery
+        ];
+        for (t, ey, ep) in cases {
+            let (y, p) = aim_deg(t);
+            assert!((y - ey).abs() < 0.01 && (p - ep).abs() < 0.01,
+                    "t={t}: got ({y:.3},{p:.3}) want ({ey},{ep})");
+        }
+        // Phase continuity where the script promises it: the sin-based
+        // sweeps start/end at 0 (t=4, 10). The transitions at t=16 (sweep →
+        // circle: 0° → 18° pitch) and at the hold changes (t=22/24/26/…)
+        // are INTENTIONAL repositioning steps — a real hand moves quickly
+        // between gestures; the EMA glides them (the stall check covers
+        // the glide: divergence never exceeds 120 px for 1.5 s).
+        for b in [4.0f32, 10.0] {
+            let (y1, p1) = aim_deg(b - 0.001);
+            let (y2, p2) = aim_deg(b + 0.001);
+            assert!((y1 - y2).abs() < 0.1 && (p1 - p2).abs() < 0.1,
+                    "discontinuity at t={b}: ({y1},{p1}) -> ({y2},{p2})");
+        }
+        // trigger pulse window
+        assert_eq!(trigger_r(33.4), 0.0);
+        assert_eq!(trigger_r(33.7), 1.0);
+        assert_eq!(trigger_r(34.0), 0.0);
+        // grips: never pressed in the scripted session (bindings: click_r
+        // comes from R1, NOT the trigger — conflating them double-fired)
+        assert_eq!(grip_r(33.7), 0.0);
+        assert_eq!(grip_l(33.7), 0.0);
+    }
+
+    /// Round-trip: the root matrices this mock emits must carry the scripted
+    /// AIM through the forwarder's aim transform (aim = f·cos − u·sin, the
+    /// driver's T_steamvrroot_xraim composition). If the forwarder's
+    /// aim_forward differs from this inverse, the simulation's expected
+    /// positions would not be reached — this pins the mock's half.
+    #[test]
+    fn root_matrices_carry_the_scripted_aim() {
+        for t in [1.0f32, 5.5, 11.5, 17.0, 23.0, 25.0, 27.0, 28.0, 30.0, 31.0, 34.0] {
+            let (yaw, pitch) = aim_deg(t);
+            let (yr, pr) = (yaw.to_radians(), pitch.to_radians());
+            let aim = (yr.sin() * pr.cos(), pr.sin(), -yr.cos() * pr.cos());
+            let m = root_from_aim(aim, (0.25, 1.1, -0.35));
+            // forwarder's basis(): right=col0, up=col1, forward=−col2
+            let f = (-m.m[0][2], -m.m[1][2], -m.m[2][2]);
+            let u = (m.m[0][1], m.m[1][1], m.m[2][1]);
+            let (s, c) = AIM_TILT_DEG.to_radians().sin_cos();
+            let got = (f.0 * c - u.0 * s, f.1 * c - u.1 * s, f.2 * c - u.2 * s);
+            let err = ((got.0 - aim.0).abs() + (got.1 - aim.1).abs()
+                     + (got.2 - aim.2).abs());
+            assert!(err < 1e-4, "t={t}: aim {aim:?} round-tripped to {got:?}");
         }
     }
 }

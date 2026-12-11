@@ -42,8 +42,8 @@ mkdir -p "$RT/bin/linux64"
 cp tests/mock-vrclient/target/release/libvrclient.so "$RT/bin/linux64/vrclient.so"
 rm -f "$RT/t0.txt" "$LOG" "$SAMPLES"
 
-# 2. daemon state before (click counter + readiness)
-read -r CLICKS_BEFORE STATE <<EOF
+# 2. daemon state before (counters + readiness)
+read -r CLICKS_BEFORE BUTTONS_BEFORE STATE <<EOF
 $(python3 - "$SOCK" <<'PY'
 import socket, sys, json
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(5)
@@ -54,11 +54,12 @@ while b"\n" not in buf:
     if not chunk: break
     buf += chunk
 st = json.loads(buf.decode().strip())
-print(st.get("stats", {}).get("clicks", 0), st.get("state", "?"))
+stats = st.get("stats", {})
+print(stats.get("clicks", 0), stats.get("buttons", 0), st.get("state", "?"))
 PY
 )
 EOF
-echo "daemon state: $STATE · clicks before: $CLICKS_BEFORE"
+echo "daemon state: $STATE · clicks before: $CLICKS_BEFORE · buttons before: $BUTTONS_BEFORE"
 [ "$STATE" = "ready" ] || echo "note: daemon not 'ready' — commands may be gated"
 
 # 3. run the REAL forwarder (live loop, same mode the daemon's vrwatch
@@ -93,8 +94,9 @@ sleep 41
 kill "$FPID" 2>/dev/null; wait "$FPID" 2>/dev/null
 kill "$SAMPLER" 2>/dev/null; wait "$SAMPLER" 2>/dev/null
 
-# 6. daemon click counter after
-CLICKS_AFTER=$(python3 - "$SOCK" <<'PY'
+# 6. daemon counters after
+read -r CLICKS_AFTER BUTTONS_AFTER <<EOF
+$(python3 - "$SOCK" <<'PY'
 import socket, sys, json
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(5)
 s.connect(sys.argv[1]); s.sendall(b"status\n")
@@ -103,9 +105,12 @@ while b"\n" not in buf:
     chunk = s.recv(65536)
     if not chunk: break
     buf += chunk
-print(json.loads(buf.decode().strip()).get("stats", {}).get("clicks", 0))
+stats = json.loads(buf.decode().strip()).get("stats", {})
+print(stats.get("clicks", 0), stats.get("buttons", 0))
 PY
 )
+EOF
 
 # 7. continuous sync audit
-python3 tests/vr-sim-analysis.py "$RT/t0.txt" "$SAMPLES" "$LOG" "$CLICKS_BEFORE" "$CLICKS_AFTER"
+python3 tests/vr-sim-analysis.py "$RT/t0.txt" "$SAMPLES" "$LOG" \
+  "$CLICKS_BEFORE" "$BUTTONS_BEFORE" "$CLICKS_AFTER" "$BUTTONS_AFTER"

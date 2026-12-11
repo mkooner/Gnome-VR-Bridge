@@ -252,7 +252,7 @@ coordinates.
 | Circle | **PASS** — max dev 18.2 px, both axes |
 | Stall window (divergence > 120 px ≥ 1.5 s — the frozen-pointer signature) | **PASS** — none |
 | Drift (2nd-half vs 1st-half median dev) | **PASS** — 12.4 px → 1.0 px (converging) |
-| Click during trigger pulse | **PASS** — daemon clicks +2 |
+| Click during trigger pulse | **PASS** — exact signature: `stats.buttons` +2 (tap press+release), `stats.clicks` +0 (grips not pressed) — see the simulation audit §4.2 for the button-conflation bug this check caught |
 | Live-loop Y variation (beats `laser=`) | **PASS** — y 861..1432, x 1021..3071 (the original bug: y constant 0) |
 | Journal markers | preflight / LASER mode / INPUT CONFIRMED / role re-resolve 2→3 / zero WARNINGs — **all PASS** |
 

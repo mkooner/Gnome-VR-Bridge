@@ -224,7 +224,7 @@ unsafe extern "C" fn in_analog(
 }
 
 unsafe extern "C" fn in_digital(
-    _action: sys::VRActionHandle_t,
+    action: sys::VRActionHandle_t,
     data: *mut sys::InputDigitalActionData_t,
     _size: u32,
     restrict: sys::VRInputValueHandle_t,
@@ -233,10 +233,17 @@ unsafe extern "C" fn in_digital(
         return 1;
     }
     let t = t();
+    // click_r ← R1, click_l ← L1 (the bindings' grip sources) — never the
+    // trigger; see sim::grip_r docs.
+    let pressed = match action {
+        A_CLICK_R => sim::grip_r(t) > 0.5,
+        A_CLICK_L => sim::grip_l(t) > 0.5,
+        _ => false,
+    };
     *data = sys::InputDigitalActionData_t {
         bActive: true,
         activeOrigin: restrict,
-        bState: sim::trigger_r(t) > 0.5,
+        bState: pressed,
         bChanged: false,
         fUpdateTime: t,
     };
