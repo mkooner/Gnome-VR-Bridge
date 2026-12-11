@@ -163,6 +163,12 @@ const BridgeIndicator = GObject.registerClass({
         this._laserOffsetX = 0;
         this._laserOffsetY = 0;
         this._hideVrCursor = false;
+        // calibration request (transient: true only while the two-anchor flow
+        // runs; the forwarder acts on the false→true edge and we reset it on
+        // completion so the next calibration re-triggers).
+        this._calibrate = false;
+        this._calibPollSource = 0;
+        this._calibState = '';
 
         // supervisor state
         this._spawned = false;       // true when WE spawned the daemon
@@ -247,6 +253,19 @@ const BridgeIndicator = GObject.registerClass({
         this._hideCursorItem = new PopupMenu.PopupMenuItem(_('Hide VR cursor'));
         this._hideCursorItem.connect('activate', () => this._toggleHideCursor());
         this.menu.addMenuItem(this._hideCursorItem);
+
+        // ---- probe-driven laser↔cursor calibration ----
+        // Puts the GNOME arrow on the VR laser's true position: the forwarder
+        // parks the arrow, you land the laser on it (twice), and the probe's
+        // UV→screen fit takes over. Written as a calibrate request in
+        // laser-control.json; progress is read back from calibration-status.
+        this._calibItem = new PopupMenu.PopupMenuItem(_('Calibrate laser ↔ cursor…'));
+        this._calibItem.connect('activate', () => this._startCalibration());
+        this.menu.addMenuItem(this._calibItem);
+        this._calibDetailItem = new PopupMenu.PopupMenuItem('');
+        this._calibDetailItem.label.add_style_class_name('gvrb-dim');
+        this._calibDetailItem.visible = false;
+        this.menu.addMenuItem(this._calibDetailItem);
 
         // refresh the debug state whenever the menu opens (it can change
         // outside the extension, e.g. via busctl)
@@ -454,6 +473,11 @@ const BridgeIndicator = GObject.registerClass({
     // stays untouched and the values survive reboots. (File APIs verified
     // against this shell's gjs: replace_contents / load_contents.)
 
+    // Live channel: $XDG_RUNTIME_DIR/gnome-vr-bridge/ (tmpfs — the forwarder
+    // reads this). Durable copy: ~/.config/gnome-vr-bridge/ (survives reboot);
+    // seeded back into the runtime dir on enable so settings + calibration
+    // persist across reboots. (File APIs verified against this shell's gjs:
+    // replace_contents / load_contents.)
     _ctlPath() {
         const dir = GLib.get_user_runtime_dir();
         if (!dir)
@@ -462,37 +486,19 @@ const BridgeIndicator = GObject.registerClass({
             [dir, 'gnome-vr-bridge', 'laser-control.json']);
     }
 
-    _loadLaserControl() {
-        const path = this._ctlPath();
-        if (!path)
-            return;
-        try {
-            const [ok, contents] =
-                Gio.File.new_for_path(path).load_contents(null);
-            if (ok && contents) {
-                let text = '';
-                for (let i = 0; i < contents.length; i++)
-                    text += String.fromCharCode(contents[i]);
-                const obj = JSON.parse(text);
-                this._laserOffsetX = Number(obj.offset_x) || 0;
-                this._laserOffsetY = Number(obj.offset_y) || 0;
-                this._hideVrCursor = Boolean(obj.hide_vr_cursor);
-            }
-        } catch (e) {
-            // missing/malformed → keep defaults
-        }
-        this._updateLaserControlLabel();
+    _configDir() {
+        const cfg = GLib.get_user_config_dir();
+        if (!cfg)
+            return null;
+        return GLib.build_filenamev([cfg, 'gnome-vr-bridge']);
     }
 
-    _writeLaserControl() {
-        const path = this._ctlPath();
-        if (!path)
-            return;
-        const data = JSON.stringify({
-            offset_x: this._laserOffsetX,
-            offset_y: this._laserOffsetY,
-            hide_vr_cursor: this._hideVrCursor,
-        });
+    _configPath(name) {
+        const dir = this._configDir();
+        return dir ? GLib.build_filenamev([dir, name]) : null;
+    }
+
+    _writeJson(path, data) {
         try {
             const file = Gio.File.new_for_path(path);
             const parent = file.get_parent();
@@ -504,9 +510,81 @@ const BridgeIndicator = GObject.registerClass({
                 bytes[i] = data.charCodeAt(i);
             file.replace_contents(bytes, null, false,
                 Gio.FileCreateFlags.REPLACE_DESTINATION, null);
+            return true;
         } catch (e) {
-            // non-fatal — the forwarder falls back to defaults
+            return false;
         }
+    }
+
+    _readJson(path) {
+        try {
+            const [ok, contents] =
+                Gio.File.new_for_path(path).load_contents(null);
+            if (!ok || !contents)
+                return null;
+            let text = '';
+            for (let i = 0; i < contents.length; i++)
+                text += String.fromCharCode(contents[i]);
+            return JSON.parse(text);
+        } catch (e) {
+            return null;
+        }
+    }
+
+    // Copy the durable config into the runtime dir if the runtime copy is
+    // missing (first boot after a reboot / fresh runtime dir).
+    _seedFromConfig() {
+        const cfg = this._configDir();
+        if (!cfg)
+            return;
+        for (const name of ['laser-control.json', 'laser-calibration.json']) {
+            const src = GLib.build_filenamev([cfg, name]);
+            const dstPath = this._ctlPath();
+            if (!dstPath)
+                continue;
+            const dst = GLib.build_filenamev(
+                [GLib.get_user_runtime_dir(), 'gnome-vr-bridge', name]);
+            if (!Gio.File.new_for_path(dst).query_exists(null) &&
+                Gio.File.new_for_path(src).query_exists(null)) {
+                try {
+                    Gio.File.new_for_path(src).copy_destination(
+                        Gio.File.new_for_path(dst),
+                        Gio.FileCopyFlags.OVERWRITE, null, null, null);
+                } catch (e) {
+                    // non-fatal
+                }
+            }
+        }
+    }
+
+    _loadLaserControl() {
+        this._seedFromConfig();
+        const path = this._ctlPath();
+        if (!path)
+            return;
+        const obj = this._readJson(path);
+        if (obj) {
+            this._laserOffsetX = Number(obj.offset_x) || 0;
+            this._laserOffsetY = Number(obj.offset_y) || 0;
+            this._hideVrCursor = Boolean(obj.hide_vr_cursor);
+        }
+        this._updateLaserControlLabel();
+    }
+
+    _writeLaserControl() {
+        const data = JSON.stringify({
+            offset_x: this._laserOffsetX,
+            offset_y: this._laserOffsetY,
+            hide_vr_cursor: this._hideVrCursor,
+            calibrate: this._calibrate,
+        });
+        const path = this._ctlPath();
+        if (path)
+            this._writeJson(path, data);
+        // mirror to the durable config (survives reboot)
+        const cfgPath = this._configPath('laser-control.json');
+        if (cfgPath)
+            this._writeJson(cfgPath, data);
     }
 
     _updateLaserControlLabel() {
@@ -542,6 +620,109 @@ const BridgeIndicator = GObject.registerClass({
         this._hideVrCursor = !this._hideVrCursor;
         this._updateLaserControlLabel();
         this._writeLaserControl();
+    }
+
+    // ---- probe-driven laser↔cursor calibration ----
+    //
+    // Request flow: write calibrate:true into laser-control.json → the
+    // forwarder (acting on the false→true edge) parks the GNOME arrow, the
+    // user lands the VR laser on it twice, and the forwarder fits the
+    // UV→screen affine and saves laser-calibration.json. Progress comes back
+    // via calibration-status.json, polled here. On completion we reset
+    // calibrate:false so the next calibration re-triggers the edge.
+
+    _calibStatusPath() {
+        const dir = GLib.get_user_runtime_dir();
+        if (!dir)
+            return null;
+        return GLib.build_filenamev(
+            [dir, 'gnome-vr-bridge', 'calibration-status.json']);
+    }
+
+    _startCalibration() {
+        if (this._calibPollSource)
+            return; // already running
+        this._calibrate = true;
+        this._calibState = '';
+        this._writeLaserControl();
+        this._updateCalibLabel();
+        this._calibPollSource = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500,
+            () => {
+                this._pollCalibStatus();
+                return GLib.SOURCE_CONTINUE;
+            });
+    }
+
+    _pollCalibStatus() {
+        if (!this._alive) {
+            this._stopCalibrationPoll();
+            return;
+        }
+        const path = this._calibStatusPath();
+        const st = path ? this._readJson(path) : null;
+        const state = st ? st.state : '';
+        const detail = st ? (st.detail || '') : '';
+        if (state !== this._calibState) {
+            this._calibState = state;
+            this._updateCalibLabel();
+        }
+        if (state === 'done' || state === 'failed') {
+            // reset the request so the next calibration re-triggers the edge
+            this._calibrate = false;
+            this._writeLaserControl();
+            this._stopCalibrationPoll();
+            // mirror the finished calibration into the durable config
+            this._mirrorCalibrationToConfig();
+            this._updateCalibLabel();
+        }
+    }
+
+    _stopCalibrationPoll() {
+        if (this._calibPollSource) {
+            GLib.source_remove(this._calibPollSource);
+            this._calibPollSource = 0;
+        }
+    }
+
+    // The forwarder writes laser-calibration.json into the runtime dir; copy
+    // it to ~/.config so it survives a reboot (seeded back on enable).
+    _mirrorCalibrationToConfig() {
+        const dir = GLib.get_user_runtime_dir();
+        const cfgPath = this._configPath('laser-calibration.json');
+        if (!dir || !cfgPath)
+            return;
+        const src = GLib.build_filenamev([dir, 'gnome-vr-bridge', 'laser-calibration.json']);
+        const obj = this._readJson(src);
+        if (obj)
+            this._writeJson(cfgPath, JSON.stringify(obj));
+    }
+
+    _updateCalibLabel() {
+        if (!this._calibItem)
+            return;
+        const running = this._calibPollSource !== 0;
+        this._calibItem.label.set_text(running ?
+            _('Calibrating…') : _('Calibrate laser ↔ cursor…'));
+        this._calibDetailItem.visible = running || this._calibState === 'done' ||
+            this._calibState === 'failed';
+        let txt = '';
+        switch (this._calibState) {
+        case 'phase1':
+            txt = _('Anchor 1: land the VR laser on the GNOME arrow, hold still');
+            break;
+        case 'phase2':
+            txt = _('Anchor 2: land the laser on the (moved) arrow, hold still');
+            break;
+        case 'done':
+            txt = _('Done — the GNOME arrow now sits on the VR laser');
+            break;
+        case 'failed':
+            txt = _('Failed — hold steadier on the arrow and retry');
+            break;
+        default:
+            txt = running ? _('Starting… (is VR running?)') : '';
+        }
+        this._calibDetailItem.label.set_text(txt);
     }
 
     // ---- UI updates ----
@@ -708,6 +889,7 @@ const BridgeIndicator = GObject.registerClass({
         this._shuttingDown = true;
         this._alive = false;
         this._stopDiagnostics();
+        this._stopCalibrationPoll();
         if (this._pollSource) {
             GLib.source_remove(this._pollSource);
             this._pollSource = 0;

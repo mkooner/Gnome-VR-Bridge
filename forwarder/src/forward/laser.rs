@@ -223,6 +223,17 @@ impl LaserPointer {
                 return None;
             }
         };
+        self.feed_raw(raw, cfg)
+    }
+
+    /// Feed a raw screen-space hit through the shared EMA + deadband pipeline
+    /// and return the value for an `abs` command this frame (None inside the
+    /// deadband). Two sources feed this: the cone mapping (`step`, above) and
+    /// — once calibrated — the XSECT probe's UV→screen affine (the laser's
+    /// TRUE position), so both share one smoothing/deadband/`last_sent` state
+    /// and the click-edge log stays accurate whichever is active. The caller
+    /// owns `step_calls` (a frame with a usable pose); this does not bump it.
+    pub fn feed_raw(&mut self, raw: (f64, f64), cfg: &LaserCfg) -> Option<(f64, f64)> {
         self.invalid_streak = 0;
         self.hits += 1;
         self.last_hit = Some(raw);

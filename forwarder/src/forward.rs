@@ -29,6 +29,7 @@
 //! synthetic states, so the pipeline can be tested without a VR session.
 
 mod actions;
+mod calibration;
 mod laser;
 mod log;
 
@@ -631,32 +632,124 @@ fn parse_screen(status: &str) -> Option<(f64, f64)> {
 
 /// Live dial-in controls written by the extension menu to
 /// `$XDG_RUNTIME_DIR/gnome-vr-bridge/laser-control.json`:
-/// `{ "offset_x": <f64>, "offset_y": <f64>, "hide_vr_cursor": <bool> }`.
-/// Missing/invalid → defaults (no offset, cursor visible). The forwarder
-/// re-reads on a short throttle so dial-in feels live; the file is tiny and
-/// the read stays off the hot path. This is a side channel on purpose: it
-/// keeps the (stable, live) daemon untouched and persists the settings
-/// across sessions.
-fn parse_laser_control(text: &str) -> (f64, f64, bool) {
+/// `{ "offset_x": <f64>, "offset_y": <f64>, "hide_vr_cursor": <bool>,
+///    "calibrate": <bool> }`.
+/// Missing/invalid → defaults (no offset, cursor visible, no calibration).
+/// The forwarder re-reads on a short throttle so dial-in feels live; the file
+/// is tiny and the read stays off the hot path. This is a side channel on
+/// purpose: it keeps the (stable, live) daemon untouched and persists the
+/// settings across sessions. `calibrate` is a REQUEST: the extension sets it
+/// true to start the two-anchor calibration; the forwarder acts on the
+/// false→true edge and reports progress via calibration-status.json (it never
+/// rewrites this file — the extension owns it).
+fn parse_laser_control(text: &str) -> (f64, f64, bool, bool) {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
-        return (0.0, 0.0, false);
+        return (0.0, 0.0, false, false);
     };
     (
         v.get("offset_x").and_then(|x| x.as_f64()).unwrap_or(0.0),
         v.get("offset_y").and_then(|x| x.as_f64()).unwrap_or(0.0),
         v.get("hide_vr_cursor").and_then(|x| x.as_bool()).unwrap_or(false),
+        v.get("calibrate").and_then(|x| x.as_bool()).unwrap_or(false),
     )
 }
 
-fn read_laser_control() -> (f64, f64, bool) {
+fn read_laser_control() -> (f64, f64, bool, bool) {
     let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") else {
-        return (0.0, 0.0, false);
+        return (0.0, 0.0, false, false);
     };
     let path = std::path::Path::new(&dir).join("gnome-vr-bridge/laser-control.json");
     let Ok(text) = std::fs::read_to_string(path) else {
-        return (0.0, 0.0, false);
+        return (0.0, 0.0, false, false);
     };
     parse_laser_control(&text)
+}
+
+// ---------------------------------------------------------------- calibration files
+
+/// `$XDG_RUNTIME_DIR/gnome-vr-bridge/laser-calibration.json` — the fitted
+/// UV→screen affine + desktop handle (written by the forwarder on a successful
+/// calibration; the extension mirrors it into ~/.config for reboot survival).
+fn calib_path() -> Option<std::path::PathBuf> {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")?;
+    Some(std::path::Path::new(&dir).join("gnome-vr-bridge/laser-calibration.json"))
+}
+
+fn load_calibration() -> Option<calibration::StoredCalibration> {
+    let text = std::fs::read_to_string(calib_path()?).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    calibration::StoredCalibration::from_json(&v)
+}
+
+fn save_calibration(c: &calibration::StoredCalibration) {
+    if let Some(path) = calib_path() {
+        let tmp = format!("{}.new", path.display());
+        let body = serde_json::to_string_pretty(&c.to_json()).unwrap_or_default();
+        if std::fs::write(&tmp, body).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+            flog!("[forward] CALIB-SAVED: handle={} sx={:.1} tx={:.1} sy={:.1} ty={:.1} \
+                  (screen {:.0}x{:.0})",
+                  c.desktop_handle, c.sx, c.tx, c.sy, c.ty, c.screen_w, c.screen_h);
+        } else {
+            flog!("[forward] CALIB-SAVE-FAILED: cannot write {}", path.display());
+        }
+    }
+}
+
+/// Progress/result for the extension UI:
+/// `{ "state": "idle"|"phase1"|"phase2"|"done"|"failed", "detail": "…" }`.
+fn write_calib_status(state: &str, detail: &str) {
+    let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") else { return };
+    let path = std::path::Path::new(&dir).join("gnome-vr-bridge/calibration-status.json");
+    let v = serde_json::json!({ "state": state, "detail": detail });
+    let _ = std::fs::write(path, v.to_string());
+}
+
+/// XSECT one overlay handle for a ray; Some(UV) on intersection. Safe by
+/// construction (POD result struct, eOrigin a c_uint input — never the no-repr
+/// enum the old get_transform_absolute probe wrote through). The ray is f32
+/// (matches the pose matrix + HmdVector3_t); the UV is widened to f64 (the
+/// affine operates in f64 screen space; f32 UV × 3072 px ≈ 0.0002 px, ample).
+fn xsect_uv(
+    table: &openvr_sys::VR_IVROverlay_FnTable,
+    handle: u64,
+    ray: &((f32, f32, f32), (f32, f32, f32)),
+) -> Option<(f64, f64)> {
+    let ((ox, oy, oz), (dx, dy, dz)) = *ray;
+    let mut params = openvr_sys::VROverlayIntersectionParams_t {
+        vSource: openvr_sys::HmdVector3_t { v: [ox, oy, oz] },
+        vDirection: openvr_sys::HmdVector3_t { v: [dx, dy, dz] },
+        eOrigin: openvr_sys::ETrackingUniverseOrigin_TrackingUniverseStanding,
+    };
+    let mut results = openvr_sys::VROverlayIntersectionResults_t {
+        vPoint: openvr_sys::HmdVector3_t { v: [0.0; 3] },
+        vNormal: openvr_sys::HmdVector3_t { v: [0.0; 3] },
+        vUVs: openvr_sys::HmdVector2_t { v: [0.0; 2] },
+        fDistance: 0.0,
+    };
+    let hit = unsafe { (table.ComputeOverlayIntersection.unwrap())(handle, &mut params, &mut results) };
+    if hit {
+        Some((results.vUVs.v[0] as f64, results.vUVs.v[1] as f64))
+    } else {
+        None
+    }
+}
+
+/// The right controller's laser ray in Standing space: (origin, aim direction),
+/// f32 (the pose matrix + HmdVector3_t native type). Same construction the 2 s
+/// geometry probe uses (aim_forward = the PSVR2 root forward tilted to the true
+/// aim axis).
+fn controller_ray(
+    sys: &openvr::System,
+    right: Option<TrackedDeviceIndex>,
+) -> Option<((f32, f32, f32), (f32, f32, f32))> {
+    let poses = sys.device_to_absolute_tracking_pose(TrackingUniverseOrigin::Standing, 0.0);
+    let p = right.and_then(|ri| poses.get(ri.0 as usize))?;
+    if !p.pose_is_valid() {
+        return None;
+    }
+    let cm = p.device_to_absolute_tracking();
+    let (dx, dy, dz) = laser::aim_forward(cm);
+    Some(((cm[0][3], cm[1][3], cm[2][3]), (dx, dy, dz)))
 }
 
 // ---------------------------------------------------------------- live mode
@@ -926,10 +1019,26 @@ pub fn run_forward() {
     let mut warned_stuck = false;
 
     // Live dial-in controls (extension → laser-control.json): laser offset +
-    // hide-VR-cursor. Re-read on a 200 ms throttle; hide acts on transition.
-    let mut ctl = (0.0f64, 0.0f64, false);
+    // hide-VR-cursor + calibrate request. Re-read on a 200 ms throttle; hide
+    // acts on transition; calibrate acts on the false→true edge.
+    let mut ctl = (0.0f64, 0.0f64, false, false);
     let mut last_ctl_read = Instant::now() - Duration::from_secs(1);
     let mut prev_hide_vr = false;
+    let mut last_calibrate_req = false;
+
+    // Probe-driven laser→pointer calibration ("two cursors, one spot"). A
+    // stored calibration (laser-calibration.json) makes the XSECT probe's UV
+    // drive the pointer exactly (affine UV→screen); the cone mapping stays the
+    // fallback. `calib_runner` is the interactive two-anchor state machine,
+    // started by the extension's calibrate request.
+    let mut calib: Option<calibration::StoredCalibration> = load_calibration();
+    let mut desktop_handle: Option<u64> = calib.as_ref().map(|c| c.desktop_handle);
+    let mut calib_runner: Option<calibration::CalibRunner> = None;
+    if let Some(c) = calib.as_ref() {
+        flog!("[forward] calibration loaded: handle={} sx={:.1} sy={:.1} tx={:.1} ty={:.1} \
+              (screen {:.0}x{:.0}) — XSECT will drive the pointer when it hits",
+              c.desktop_handle, c.sx, c.sy, c.tx, c.ty, c.screen_w, c.screen_h);
+    }
 
     loop {
         let now = Instant::now();
@@ -940,8 +1049,30 @@ pub fn run_forward() {
         if now.duration_since(last_ctl_read) >= Duration::from_millis(200) {
             last_ctl_read = now;
             ctl = read_laser_control();
+            let calibrate_req = ctl.3;
+            // false→true edge starts the two-anchor calibration (once).
+            if calibrate_req && !last_calibrate_req && calib_runner.is_none() {
+                match screen {
+                    Some((sw, sh)) => {
+                        let anchors = calibration::default_anchors(sw, sh);
+                        calib_runner = Some(calibration::CalibRunner::new(
+                            anchors, (sw, sh), calibration::CalibCfg::default()));
+                        flog!("[forward] CALIB-START: park the GNOME arrow, aim the VR \
+                               laser onto it, hold still. Anchor 1 → ({:.0},{:.0}), \
+                               then anchor 2 → ({:.0},{:.0})",
+                              anchors[0].0, anchors[0].1, anchors[1].0, anchors[1].1);
+                        write_calib_status("phase1",
+                            "Aim the VR laser onto the GNOME arrow and hold still");
+                    }
+                    None => {
+                        flog!("[forward] CALIB-START-FAILED: screen geometry unknown");
+                        write_calib_status("failed", "screen geometry unknown");
+                    }
+                }
+            }
+            last_calibrate_req = calibrate_req;
         }
-        let (ctl_ox, ctl_oy, ctl_hide) = ctl;
+        let (ctl_ox, ctl_oy, ctl_hide, _ctl_calibrate) = ctl;
 
         // Hide-VR-cursor toggle (acts on transition): ask SteamVR to stop
         // drawing the laser splat over the overlays (HideLaserIntersection).
@@ -1034,7 +1165,64 @@ pub fn run_forward() {
         // old same-frame requirement discarded valid controller input on
         // every one of the 163 study samples in the 2026-12-10 sessions).
         let mut laser_hit: Option<(f64, f64)> = None;
-        if laser_active {
+
+        // ---- calibration phase (interactive two-anchor) ----
+        // While active, the GNOME arrow is parked at each anchor in turn and
+        // the user lands the VR laser on it; XSECT samples over all overlays
+        // identify the desktop handle and fit the UV→screen affine. Normal
+        // laser driving is paused (laser_hit stays None → no abs from the
+        // cone); the park `abs` is sent directly.
+        if calib_runner.is_some() {
+            let ray = controller_ray(&sys, right);
+            let hits: Vec<(u64, (f64, f64))> = match (overlay_table, ray.as_ref()) {
+                (Some(table), Some(ray)) => overlay_handles
+                    .iter()
+                    .filter_map(|&h| xsect_uv(table, h, ray).map(|uv| (h, uv)))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let step = {
+                let runner = calib_runner.as_mut().unwrap();
+                runner.feed(&hits, now)
+            };
+            match step {
+                calibration::CalibStep::Park(_phase, x, y) => {
+                    let cmd = format!("abs {x:.1} {y:.1}");
+                    if let Err(e) = bridge.send(&cmd) {
+                        flog!("[forward] CALIB park send failed: {e}");
+                    }
+                    flog!("[forward] CALIB-PARK anchor {} → ({x:.0},{y:.0}): \
+                           aim the VR laser onto the GNOME arrow and HOLD STILL",
+                          _phase + 1);
+                }
+                calibration::CalibStep::Sampling => {}
+                calibration::CalibStep::Complete(result) => {
+                    calib_runner = None;
+                    match result {
+                        Some((handle, affine)) => {
+                            let (sw, sh) = screen.unwrap_or((0.0, 0.0));
+                            let stored = calibration::StoredCalibration::from_fit(
+                                &affine, handle, sw, sh);
+                            flog!("[forward] CALIB-DONE: desktop handle={handle} \
+                                  sx={:.1} sy={:.1} tx={:.1} ty={:.1} — XSECT now drives \
+                                  the pointer (cone mapping = fallback)",
+                                  affine.sx, affine.sy, affine.tx, affine.ty);
+                            save_calibration(&stored);
+                            calib = Some(stored);
+                            desktop_handle = Some(handle);
+                            write_calib_status("done",
+                                &format!("desktop handle {handle} — cursors aligned"));
+                        }
+                        None => {
+                            flog!("[forward] CALIB-FAILED: no plausible desktop-overlay \
+                                  fit — hold the laser steadier on the arrow and retry");
+                            write_calib_status("failed",
+                                "no plausible fit — retry, holding steadier");
+                        }
+                    }
+                }
+            }
+        } else if laser_active {
             let (sw, sh) = screen.unwrap();
             let poses = sys.device_to_absolute_tracking_pose(
                 TrackingUniverseOrigin::Standing, 0.0);
@@ -1073,12 +1261,36 @@ pub fn run_forward() {
                 let hm = hmd_pose
                     .filter(|p| p.pose_is_valid())
                     .map(|p| p.device_to_absolute_tracking());
-                // Live dial-in offset (extension laser-control.json) applied
-                // to the mapped hit before it becomes an `abs` — slides the
-                // GNOME pointer onto the VR laser splat exactly.
-                laser_hit = laser_ptr
-                    .step(hm, cm, sw, sh, &laser_cfg)
-                    .map(|(x, y)| (x + ctl_ox, y + ctl_oy));
+                // Pointer source, in priority order:
+                //   1. CALIBRATED XSECT — the probe's UV through the fitted
+                //      affine is the laser's TRUE screen position; feeding it
+                //      through the shared EMA+deadband pipeline puts the GNOME
+                //      arrow exactly on the VR laser ("two cursors, one spot").
+                //   2. cone mapping (forward::laser) — the fallback for frames
+                //      where the probe misses (ray off the desktop overlay) or
+                //      before the first calibration.
+                // The live dial-in offset (extension laser-control.json) is
+                // applied last in both cases (fine-tune on top).
+                let xsect_raw = match (overlay_table, desktop_handle, calib.as_ref()) {
+                    (Some(table), Some(dh), Some(c)) if c.valid_for(sw, sh) => {
+                        let (dx, dy, dz) = laser::aim_forward(cm);
+                        let ray = ((cm[0][3], cm[1][3], cm[2][3]), (dx, dy, dz));
+                        xsect_uv(table, dh, &ray)
+                            .map(|uv| c.to_affine().apply(uv.0, uv.1))
+                    }
+                    _ => None,
+                };
+                laser_hit = match xsect_raw {
+                    Some(raw) => {
+                        laser_ptr.step_calls += 1;
+                        laser_ptr
+                            .feed_raw(raw, &laser_cfg)
+                            .map(|(x, y)| (x + ctl_ox, y + ctl_oy))
+                    }
+                    None => laser_ptr
+                        .step(hm, cm, sw, sh, &laser_cfg)
+                        .map(|(x, y)| (x + ctl_ox, y + ctl_oy)),
+                };
             } else {
                 laser_ptr.invalid_streak += 1;
                 prev_ctl_mat = None;
@@ -1613,19 +1825,24 @@ mod tests {
         assert_eq!(
             parse_laser_control(
                 r#"{"offset_x":12.5,"offset_y":-3.0,"hide_vr_cursor":true}"#),
-            (12.5, -3.0, true)
+            (12.5, -3.0, true, false)
+        );
+        // calibrate request parses
+        assert_eq!(
+            parse_laser_control(r#"{"calibrate":true}"#),
+            (0.0, 0.0, false, true)
         );
         // missing fields → per-field defaults
-        assert_eq!(parse_laser_control(r#"{"offset_x":7.0}"#), (7.0, 0.0, false));
-        assert_eq!(parse_laser_control("{}"), (0.0, 0.0, false));
+        assert_eq!(parse_laser_control(r#"{"offset_x":7.0}"#), (7.0, 0.0, false, false));
+        assert_eq!(parse_laser_control("{}"), (0.0, 0.0, false, false));
         // wrong types → default for that field (as_f64/as_bool reject them)
         assert_eq!(
             parse_laser_control(r#"{"offset_x":"nope","hide_vr_cursor":1}"#),
-            (0.0, 0.0, false)
+            (0.0, 0.0, false, false)
         );
         // garbage / empty → all defaults
-        assert_eq!(parse_laser_control(""), (0.0, 0.0, false));
-        assert_eq!(parse_laser_control("not json"), (0.0, 0.0, false));
+        assert_eq!(parse_laser_control(""), (0.0, 0.0, false, false));
+        assert_eq!(parse_laser_control("not json"), (0.0, 0.0, false, false));
     }
 
     /// The study noise filter must drop frame-rate noise + reserved events
