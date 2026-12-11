@@ -27,11 +27,23 @@
 //     direction-only map works from any comfortable hold and is
 //     jitter-stable; the SteamVR laser overlay still shows the true ray,
 //     and both agree on direction.
-//   * Controller forward = −Z column of the OpenVR pose matrix (the same
-//     axis the driver's own lasermouse pose binding uses).
+//   * Pointing direction = the controller's AIM axis, NOT the raw pose
+//     forward. The pose the runtime reports for the PSVR2 Sense is the
+//     driver's "root"; the driver's own pose chain (pssense_driver.c,
+//     T_steamvrroot_xraim = X-rot(−39.4°)) puts the aim axis 39.4° below
+//     the root's forward, around the root's right axis. Using the raw
+//     forward (the 2026-12-10 17:56 session) reported every aim ~39° too
+//     high: X still tracked (rotation about the right axis preserves the
+//     horizontal azimuth) but Y saturated the top edge — "moves only on
+//     X, locked to the top row".
 //
 // All math is pure (unit-testable); `LaserPointer` adds the stateful
 // jitter smoothing + deadband gating used by the live loop.
+
+/// PSVR2 Sense: angle (deg) between the reported root pose's forward axis
+/// and the controller's true aim axis, from the driver's pose chain
+/// (T_steamvrroot_xraim = X-rot(−39.4°): aim = root · X-rot(−39.4°)).
+pub const PSVR2_AIM_TILT_DEG: f32 = 39.4;
 
 /// Tunables (defaults chosen for a seated desktop replacement; the study
 /// logging records hit values so the next session can refine them).
@@ -75,6 +87,23 @@ fn basis(m: &Mat34) -> ((f32, f32, f32), (f32, f32, f32), (f32, f32, f32), (f32,
     )
 }
 
+/// The controller's pointing (AIM) direction from its pose matrix.
+///
+/// The runtime reports the PSVR2 Sense driver's ROOT pose; the driver's own
+/// pose chain places the aim axis at X-rot(−39.4°) from the root
+/// (pssense_driver.c: T_steamvrroot_xraim), i.e. aim = root · X-rot(−39.4°).
+/// Expanding that rotation on the root basis (right = col 0, up = col 1,
+/// forward = −col 2): aim = forward·cos(tilt) − up·sin(tilt) — the forward
+/// axis tilted `PSVR2_AIM_TILT_DEG` downward around the right axis. The
+/// rotation leaves the horizontal azimuth unchanged, which is why the raw
+/// forward mapped X correctly but pinned Y to the top edge (2026-12-10
+/// 17:56 session).
+pub fn aim_forward(ctl: &Mat34) -> (f32, f32, f32) {
+    let (_, u, f, _) = basis(ctl);
+    let (s, c) = PSVR2_AIM_TILT_DEG.to_radians().sin_cos();
+    (f.0 * c - u.0 * s, f.1 * c - u.1 * s, f.2 * c - u.2 * s)
+}
+
 /// Head yaw direction (x, z), or None when degenerate (looking straight
 /// up/down — the yaw is undefined there).
 pub fn head_yaw(hmd: &Mat34) -> Option<(f32, f32)> {
@@ -94,7 +123,7 @@ pub fn head_yaw(hmd: &Mat34) -> Option<(f32, f32)> {
 /// kill the mapping. None means no reference was ever established.
 pub fn raw_hit(yaw: Option<(f32, f32)>, ctl: &Mat34, phys_w: f64, phys_h: f64,
                cfg: &LaserCfg) -> Option<(f64, f64)> {
-    let (_, _, cf, _) = basis(ctl);
+    let cf = aim_forward(ctl);
 
     // Screen frame: normal = head yaw (vertical reference plane), right =
     // n × world_up, up = world up.
@@ -245,6 +274,32 @@ mod tests {
          fwd.0 * up.1 - fwd.1 * up.0)
     }
 
+    /// Root pose matrix whose AIM direction is `aim` (unit): the mapping
+    /// under test consumes the aim, so the root's forward/up axes are the
+    /// aim rotated back by PSVR2_AIM_TILT_DEG around the right axis
+    /// (inverse of aim = f·cos − u·sin). `w` is any unit vector ⊥ `aim`;
+    /// it fixes the roll.
+    fn root_with_aim(aim: (f32, f32, f32), w: (f32, f32, f32),
+                     pos: (f32, f32, f32)) -> Mat34 {
+        let (s, c) = PSVR2_AIM_TILT_DEG.to_radians().sin_cos();
+        let f = (c * aim.0 + s * w.0, c * aim.1 + s * w.1, c * aim.2 + s * w.2);
+        let u = (c * w.0 - s * aim.0, c * w.1 - s * aim.1, c * w.2 - s * aim.2);
+        let r = right_of(f, u); // f × u = right (identity check above)
+        mat(r, u, f, pos)
+    }
+
+    /// Root matrix from a logged root-forward vector (the study lines
+    /// record only forward), assuming no roll: up = the world-up component
+    /// perpendicular to fwd. Used to replay live-session data.
+    fn root_from_logged_fwd(fwd: (f32, f32, f32)) -> Mat34 {
+        let d = fwd.1; // fwd · world_up
+        let mut u = (-fwd.0 * d, 1.0 - fwd.1 * d, -fwd.2 * d);
+        let n = (u.0 * u.0 + u.1 * u.1 + u.2 * u.2).sqrt();
+        u = (u.0 / n, u.1 / n, u.2 / n);
+        let r = right_of(fwd, u);
+        mat(r, u, fwd, (0.0, 1.4, 0.0))
+    }
+
     /// Rotate a (forward, right) frame around world Y by `deg`
     /// (positive = toward −X, i.e. left when facing −Z).
     fn yaw_frame(deg: f32) -> ((f32, f32, f32), (f32, f32, f32)) {
@@ -266,7 +321,7 @@ mod tests {
     #[test]
     fn pointing_straight_ahead_maps_to_screen_center() {
         let cfg = LaserCfg::default();
-        let ctl = ident((0.2, 1.2, -0.3));
+        let ctl = root_with_aim((0.0, 0.0, -1.0), (1.0, 0.0, 0.0), (0.2, 1.2, -0.3));
         let (x, y) = raw_hit(yaw_ahead(), &ctl, W, H, &cfg).unwrap();
         assert!((x - W / 2.0).abs() < 1.0, "x={x}");
         assert!((y - H / 2.0).abs() < 1.0, "y={y}");
@@ -275,8 +330,8 @@ mod tests {
     #[test]
     fn position_does_not_matter_direction_only() {
         let cfg = LaserCfg::default();
-        let low = ident((0.3, 1.0, -0.2));
-        let high = ident((0.3, 1.7, -0.2));
+        let low = root_with_aim((0.0, 0.0, -1.0), (1.0, 0.0, 0.0), (0.3, 1.0, -0.2));
+        let high = root_with_aim((0.0, 0.0, -1.0), (1.0, 0.0, 0.0), (0.3, 1.7, -0.2));
         let a = raw_hit(yaw_ahead(), &low, W, H, &cfg).unwrap();
         let b = raw_hit(yaw_ahead(), &high, W, H, &cfg).unwrap();
         assert!((a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01);
@@ -285,8 +340,8 @@ mod tests {
     #[test]
     fn cone_edge_maps_to_screen_edge() {
         let cfg = LaserCfg::default(); // ±40° cone
-        let (f, r) = yaw_frame(40.0); // 40° to the left
-        let ctl = mat(r, (0.0, 1.0, 0.0), f, (0.0, 1.4, 0.0));
+        let (f, _r) = yaw_frame(40.0); // 40° to the left
+        let ctl = root_with_aim(f, (0.0, 1.0, 0.0), (0.0, 1.4, 0.0));
         let (x, _y) = raw_hit(yaw_ahead(), &ctl, W, H, &cfg).unwrap();
         assert!(x.abs() < 2.0, "40° left should land at the left edge, x={x}");
     }
@@ -294,10 +349,10 @@ mod tests {
     #[test]
     fn pointing_up_maps_toward_top_and_is_clamped() {
         let cfg = LaserCfg::default();
-        // pitch 40° up: vertical cone is ≈25° for 16:9 → beyond the top edge
+        // aim 40° up: vertical cone is ≈25° for 16:9 → beyond the top edge
         let s = 40.0f32.to_radians().sin();
         let c = 40.0f32.to_radians().cos();
-        let ctl = mat((1.0, 0.0, 0.0), (0.0, c, s), (0.0, s, -c), (0.0, 1.4, 0.0));
+        let ctl = root_with_aim((0.0, s, -c), (0.0, c, s), (0.0, 1.4, 0.0));
         let (_x, y) = raw_hit(yaw_ahead(), &ctl, W, H, &cfg).unwrap();
         assert_eq!(y, 0.0, "y={y}");
     }
@@ -307,7 +362,7 @@ mod tests {
         let cfg = LaserCfg::default();
         let s = 40.0f32.to_radians().sin();
         let c = 40.0f32.to_radians().cos();
-        let ctl = mat((1.0, 0.0, 0.0), (0.0, c, -s), (0.0, -s, -c), (0.0, 1.4, 0.0));
+        let ctl = root_with_aim((0.0, -s, -c), (0.0, c, -s), (0.0, 1.4, 0.0));
         let (_x, y) = raw_hit(yaw_ahead(), &ctl, W, H, &cfg).unwrap();
         assert_eq!(y, H, "y={y}");
     }
@@ -315,16 +370,16 @@ mod tests {
     #[test]
     fn ray_away_from_plane_returns_none() {
         let cfg = LaserCfg::default();
-        // controller facing +Z (behind the user)
-        let ctl = mat((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0), (0.0, 1.4, 0.0));
+        // controller aiming +Z (behind the user)
+        let ctl = root_with_aim((0.0, 0.0, 1.0), (1.0, 0.0, 0.0), (0.0, 1.4, 0.0));
         assert!(raw_hit(yaw_ahead(), &ctl, W, H, &cfg).is_none());
     }
 
     #[test]
     fn ray_parallel_to_plane_returns_none() {
         let cfg = LaserCfg::default();
-        // controller pointing straight up (parallel to the screen plane)
-        let ctl = mat((1.0, 0.0, 0.0), (0.0, 0.0, 1.0), (0.0, 1.0, 0.0), (0.0, 1.4, 0.0));
+        // controller aiming straight up (parallel to the screen plane)
+        let ctl = root_with_aim((0.0, 1.0, 0.0), (0.0, 0.0, -1.0), (0.0, 1.4, 0.0));
         assert!(raw_hit(yaw_ahead(), &ctl, W, H, &cfg).is_none());
     }
 
@@ -394,9 +449,9 @@ mod tests {
         let mut lp = LaserPointer::new();
         let cfg = LaserCfg { smooth_alpha: 0.5, deadband_px: 1.5, ..Default::default() };
         let hmd = ident((0.0, 1.6, 0.0));
-        let ctl_a = ident((0.2, 1.4, -0.3));
-        let (f, r) = yaw_frame(5.0);
-        let ctl_b = mat(r, (0.0, 1.0, 0.0), f, (0.2, 1.4, -0.3));
+        let ctl_a = root_with_aim((0.0, 0.0, -1.0), (1.0, 0.0, 0.0), (0.2, 1.4, -0.3));
+        let (f, _r) = yaw_frame(5.0);
+        let ctl_b = root_with_aim(f, (0.0, 1.0, 0.0), (0.2, 1.4, -0.3));
 
         // first hit always sends (no stale position to compare against)
         assert!(lp.step(Some(&hmd), &ctl_a, W, H, &cfg).is_some());
@@ -419,7 +474,7 @@ mod tests {
         let cfg = LaserCfg::default();
         let hmd = ident((0.0, 1.6, 0.0));
         let good = ident((0.2, 1.4, -0.3));
-        let away = mat((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0), (0.0, 1.4, 0.0));
+        let away = root_with_aim((0.0, 0.0, 1.0), (1.0, 0.0, 0.0), (0.0, 1.4, 0.0));
         assert!(lp.step(Some(&hmd), &good, W, H, &cfg).is_some());
         assert!(lp.step(Some(&hmd), &away, W, H, &cfg).is_none()); // pointing away
         assert_eq!(lp.invalid_streak, 1);
@@ -441,12 +496,68 @@ mod tests {
         let cfg = LaserCfg::default();
         let s = 20.0f32.to_radians().sin();
         let c = 20.0f32.to_radians().cos();
-        let ctl = mat((1.0, 0.0, 0.0), (0.0, c, s), (0.0, s, -c), (0.0, 1.4, 0.0));
+        let ctl = root_with_aim((0.0, s, -c), (0.0, c, s), (0.0, 1.4, 0.0));
         let (_, y169) = raw_hit(yaw_ahead(), &ctl, 3840.0, 2160.0, &cfg).unwrap();
         let (_, y43) = raw_hit(yaw_ahead(), &ctl, 3840.0, 2880.0, &cfg).unwrap();
         let d169 = (2160.0 / 2.0 - y169).abs();
         let d43 = (2880.0 / 2.0 - y43).abs();
         assert!((d169 - d43).abs() < 1.0,
                 "center distance differs: {d169} vs {d43}");
+    }
+
+    #[test]
+    fn aim_tilt_matches_the_driver_chain() {
+        // Driver chain (pssense_driver.c): aim = root · X-rot(−39.4°)
+        // (T_steamvrroot_xraim). Identity root → aim tilted DOWN by the
+        // tilt angle around the root's right axis.
+        let id = ident((0.0, 1.4, 0.0));
+        let a = aim_forward(&id);
+        let t = PSVR2_AIM_TILT_DEG.to_radians();
+        assert!(a.0.abs() < 1e-4 && (a.1 + t.sin()).abs() < 1e-4
+                    && (a.2 + t.cos()).abs() < 1e-4, "aim={a:?}");
+        // Round-trip: any aim direction survives root construction.
+        let aims: [(f32, f32, f32); 5] = [(0.0, 0.0, -1.0), (0.3, -0.2, -0.93),
+                                          (-0.5, 0.4, -0.77), (0.0, 1.0, 0.0),
+                                          (0.0, -1.0, 0.0)];
+        for aim in aims {
+            let n = (aim.0 * aim.0 + aim.1 * aim.1 + aim.2 * aim.2).sqrt();
+            let aim = (aim.0 / n, aim.1 / n, aim.2 / n);
+            let mut w = if aim.0.abs() < 0.9 { (1.0, 0.0, 0.0) } else { (0.0, 1.0, 0.0) };
+            let d = w.0 * aim.0 + w.1 * aim.1 + w.2 * aim.2;
+            w = (w.0 - aim.0 * d, w.1 - aim.1 * d, w.2 - aim.2 * d);
+            let wn = (w.0 * w.0 + w.1 * w.1 + w.2 * w.2).sqrt();
+            let w = (w.0 / wn, w.1 / wn, w.2 / wn);
+            let ctl = root_with_aim(aim, w, (0.0, 1.4, 0.0));
+            let got = aim_forward(&ctl);
+            assert!((got.0 - aim.0).abs() < 1e-4 && (got.1 - aim.1).abs() < 1e-4
+                        && (got.2 - aim.2).abs() < 1e-4,
+                    "aim {aim:?} → {got:?}");
+        }
+    }
+
+    #[test]
+    fn session_replay_aim_fix_unlocks_vertical() {
+        // 2026-12-10 17:56 session, study lines (right-controller ROOT
+        // forward as logged). The user aimed at the monitor throughout, but
+        // the raw-forward mapping reported every aim ~39° too high and
+        // pinned y to the top edge ("locked to the top row", y=0 in every
+        // beat while x swept 388→3072). With the driver's aim tilt the same
+        // hand directions spread across the vertical axis instead.
+        let cfg = LaserCfg::default();
+        let yaw = yaw_ahead();
+        // t=6107: hand low, aim slightly downward → lower-middle screen
+        let low = root_from_logged_fwd((0.120, 0.357, -0.926));
+        // t=8347: hand raised, aim upward → upper screen
+        let high = root_from_logged_fwd((0.149, 0.827, -0.543));
+        let (_x1, y1) = raw_hit(yaw, &low, W, H, &cfg).unwrap();
+        let (_x2, y2) = raw_hit(yaw, &high, W, H, &cfg).unwrap();
+        assert!(y1 > 0.75 * H && y1 < H, "low aim should sit lower screen, y={y1}");
+        assert!(y2 > 0.0 && y2 < 0.5 * H && y2 < y1,
+                "high aim should sit upper screen, y2={y2} vs y1={y1}");
+        // …and the raw forward these poses report is what pinned y to 0:
+        let raw_low_sv = 0.357f64 / 0.926; // fwd.y / fwd·n
+        let tan_cone_v = cfg.cone_half_deg.to_radians().tan() as f64 * (H / W);
+        assert!(0.5 - raw_low_sv / tan_cone_v * 0.5 < 0.15,
+                "sanity: raw-forward mapping was near the top edge");
     }
 }

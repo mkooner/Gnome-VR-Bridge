@@ -1232,7 +1232,7 @@ mod tests {
         let dt = Duration::from_millis(10);
         let mut pulled = idle();
         pulled.axis[1].x = 0.8; // past click_on (0.55)
-        let mut released = idle(); // 0.0 < click_off (0.45)
+        let released = idle(); // 0.0 < click_off (0.45)
 
         let c1 = f.step(None, Some(&pulled), t0, dt);
         assert_eq!(c1, vec!["button down left".to_string()], "pull presses the button");
@@ -1464,15 +1464,23 @@ pub fn run_laser_test() {
         [0.0, 1.0, 0.0, 1.6],
         [0.0, 0.0, 1.0, 0.0],
     ];
-    // Right controller: pointing 20° right (+X) and 10° up, at (0.2, 1.4, −0.3).
+    // Right controller: AIM pointing 20° right (+X) and 10° up, at
+    // (0.2, 1.4, −0.3). The mapping consumes the AIM axis (driver chain:
+    // aim = root · X-rot(−39.4°)), so build the ROOT whose aim is this
+    // direction: root axes = the aim rotated back by the tilt around the
+    // right axis (inverse of aim = f·cos − u·sin).
     let yaw = 20f32.to_radians();
     let pitch = 10f32.to_radians();
-    let f = (yaw.sin() * pitch.cos(), pitch.sin(), -yaw.cos() * pitch.cos());
-    // orthonormalize: right = normalize(f × world_up), up = right × f
-    let mut r = (-f.2, 0.0f32, f.0);
-    let rn = (r.0 * r.0 + r.2 * r.2).sqrt();
-    r = (r.0 / rn, 0.0, r.2 / rn);
-    let u = (r.1 * f.2 - r.2 * f.1, r.2 * f.0 - r.0 * f.2, r.0 * f.1 - r.1 * f.0);
+    let aim = (yaw.sin() * pitch.cos(), pitch.sin(), -yaw.cos() * pitch.cos());
+    // w = world-up component perpendicular to aim (fixes the roll)
+    let mut w = (-aim.0 * aim.1, 1.0 - aim.1 * aim.1, -aim.2 * aim.1);
+    let wn = (w.0 * w.0 + w.1 * w.1 + w.2 * w.2).sqrt();
+    w = (w.0 / wn, w.1 / wn, w.2 / wn);
+    let (ts, tc) = laser::PSVR2_AIM_TILT_DEG.to_radians().sin_cos();
+    let f = (tc * aim.0 + ts * w.0, tc * aim.1 + ts * w.1, tc * aim.2 + ts * w.2);
+    let u = (tc * w.0 - ts * aim.0, tc * w.1 - ts * aim.1, tc * w.2 - ts * aim.2);
+    // right = f × u (identity check: (0,0,−1)×(0,1,0) = (1,0,0))
+    let r = (f.1 * u.2 - f.2 * u.1, f.2 * u.0 - f.0 * u.2, f.0 * u.1 - f.1 * u.0);
     let ctl: [[f32; 4]; 3] = [
         [r.0, u.0, -f.0, 0.2],
         [r.1, u.1, -f.1, 1.4],
