@@ -258,6 +258,16 @@ impl LaserPointer {
         self.hits += 1;
         self.last_hit = Some(raw);
 
+        // A FRESH hit (first after release()/long-loss reset) always emits,
+        // regardless of the deadband: re-acquiring means "I am pointing here
+        // NOW", and the cursor must snap to the laser — even when the re-
+        // acquire position is within the deadband of the PRE-release
+        // last_sent (the 2026-12-11 re-acquire hole: a mouse yank while
+        // released + re-pointing at the exact same spot with a still hand
+        // would otherwise leave the cursor stranded, because the deadband
+        // references the stale pre-release position).
+        let fresh = !self.snapped;
+
         // EMA smoothing (first hit snaps — no stale initial value).
         let a = cfg.smooth_alpha.clamp(0.05, 1.0) as f64;
         let s = if !self.snapped || self.smoothed.is_none() {
@@ -270,7 +280,7 @@ impl LaserPointer {
         self.smoothed = Some(s);
 
         // Deadband gate: only send when the pointer actually moved.
-        let moved = match self.last_sent {
+        let moved = fresh || match self.last_sent {
             None => true,
             Some((lx, ly)) => (s.0 - lx).hypot(s.1 - ly) >= cfg.deadband_px,
         };
@@ -647,6 +657,46 @@ mod tests {
         // final emitted position is within the deadband of the hold center
         let sent = lp.last_sent.unwrap();
         assert!((sent.0 - center.0).hypot(sent.1 - center.1) <= cfg.deadband_px + 1.0);
+    }
+
+    /// The 2026-12-11 re-acquire hole: after release() (ray off the virtual
+    /// screen), the deadband still references the PRE-release last_sent. A
+    /// mouse yank while released + re-pointing at the exact same spot with a
+    /// still hand would suppress the snap (|raw − last_sent| < deadband) and
+    /// strand the cursor. A fresh hit must ALWAYS emit — re-acquiring means
+    /// "pointing here NOW", and the cursor must snap to the laser.
+    #[test]
+    fn reacquire_after_release_snaps_even_within_deadband() {
+        let mut lp = LaserPointer::new();
+        let cfg = LaserCfg::default();
+        let spot = (1500.0, 900.0);
+
+        // pointing: first hit emits, identical frames are deadband-gated
+        assert!(lp.feed_raw(spot, &cfg).is_some());
+        assert!(lp.feed_raw(spot, &cfg).is_none(), "still hand: deadband holds");
+
+        // ray leaves the screen → release (the live loop calls this every
+        // miss frame). The physical mouse yanks the cursor meanwhile —
+        // invisible to the forwarder; last_sent stays at the old spot.
+        lp.release();
+        assert!(lp.smoothed.is_none() && !lp.snapped);
+
+        // re-point at the EXACT same spot with a still hand: the raw hit is
+        // within the deadband of the stale last_sent — but the fresh snap
+        // must still emit, pulling the cursor back onto the laser.
+        let out = lp.feed_raw(spot, &cfg);
+        assert!(out.is_some(), "re-acquire must snap, not strand the cursor");
+        let (x, y) = out.unwrap();
+        assert!((x - spot.0).abs() < 1e-9 && (y - spot.1).abs() < 1e-9);
+        // and subsequent still frames are gated again (no spam)
+        assert!(lp.feed_raw(spot, &cfg).is_none());
+
+        // same guarantee after a long invalid streak (reset_smoothing path)
+        lp.invalid_streak = 31;
+        lp.reset_smoothing();
+        assert!(lp.smoothed.is_none());
+        assert!(lp.feed_raw(spot, &cfg).is_some(),
+                "re-acquire after long loss must also snap");
     }
 
     #[test]
