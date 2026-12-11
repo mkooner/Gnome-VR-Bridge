@@ -734,14 +734,33 @@ fn xsect_uv(
     }
 }
 
-/// The dominant overlay = the one with the most XSECT hits. The desktop view
-/// is the surface the user points at, so it dominates overwhelmingly
-/// (measured 2026-12-11 from the session's own probe: 130 hits vs 3 and 1 for
-/// UI panels). Ties break toward the smaller handle, so the choice is
-/// deterministic. This is how the LIVE desktop handle is found — no calibration,
-/// no pinned handle from a stale file.
+/// Minimum XSECT hits before an overlay may be published as the desktop.
+///
+/// The 2026-12-11 14:28 session exposed a handle on a SINGLE probe hit
+/// (14:28:26), then flipped to the real desktop 4 s later (14:28:30) — the
+/// pointer drove from the wrong surface's UVs for that whole window. The
+/// real dominance is overwhelming (measured 130 hits vs 3/1 for UI panels),
+/// so a 5-hit floor costs a few probes at session start (the pointer stays
+/// idle — the stale calibration handle never intersects — instead of driving
+/// from garbage) and makes 1-hit flips impossible.
+const MIN_DESKTOP_HITS: u32 = 5;
+
+/// The dominant overlay = the one with the most XSECT hits, once it has at
+/// least [`MIN_DESKTOP_HITS`] of them. The desktop view is the surface the
+/// user points at, so it dominates overwhelmingly (measured 2026-12-11 from
+/// the session's own probe: 130 hits vs 3 and 1 for UI panels). Ties break
+/// toward the smaller handle, so the choice is deterministic. This is how the
+/// LIVE desktop handle is found — no calibration, no pinned handle from a
+/// stale file.
 fn dominant_overlay(hits: &std::collections::HashMap<u64, u32>) -> Option<u64> {
+    dominant_overlay_min(hits, MIN_DESKTOP_HITS)
+}
+
+/// [`dominant_overlay`] with an explicit hit floor (the floor itself is
+/// unit-tested against the 14:28 1-hit-flip scenario).
+fn dominant_overlay_min(hits: &std::collections::HashMap<u64, u32>, min: u32) -> Option<u64> {
     hits.iter()
+        .filter(|(_, &n)| n >= min)
         .max_by_key(|(&h, &n)| (n, std::cmp::Reverse(h)))
         .map(|(&h, _)| h)
 }
@@ -2231,6 +2250,29 @@ mod tests {
         surge.insert(90194313223u64, 130);
         surge.insert(73014444035u64, 4);
         assert_eq!(dominant_overlay(&surge), Some(90194313223));
+    }
+
+    /// The 2026-12-11 14:28 bootstrap bug: a stray overlay with ONE hit was
+    /// published as the desktop at 14:28:26, then the real desktop took over
+    /// at 14:28:30 — the pointer drove from the wrong surface's UVs for 4 s.
+    /// The hit floor makes 1-hit publishes impossible while still resolving
+    /// the real desktop (130 hits) within the first probes.
+    #[test]
+    fn desktop_floor_blocks_early_1hit_flips() {
+        let mut early = std::collections::HashMap::new();
+        early.insert(42949672969u64, 1); // the 14:28:26 stray handle
+        assert_eq!(dominant_overlay(&early), None,
+                   "1 hit must NOT publish (would drive the pointer from garbage)");
+        // one more probe on the real desktop → it resolves immediately
+        early.insert(34359738375u64, 5);
+        assert_eq!(dominant_overlay(&early), Some(34359738375));
+        // the floor also blocks a LONE stray from stealing an established
+        // desktop: counts are cumulative, so the stray never reaches 5 while
+        // the desktop sits at 130 — and even if it did, it must out-hit it.
+        let mut steady = std::collections::HashMap::new();
+        steady.insert(34359738375u64, 130);
+        steady.insert(42949672969u64, 3);
+        assert_eq!(dominant_overlay(&steady), Some(34359738375));
     }
 
     /// The laser's pose-usage gate (2026-12-10 19:00 session fix): the

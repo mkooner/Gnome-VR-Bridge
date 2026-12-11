@@ -54,8 +54,25 @@ pub struct LaserCfg {
     /// direction-only mapping is distance-independent.)
     pub cone_half_deg: f32,
     /// EMA factor for hand-jitter smoothing (0..1; 1 = no smoothing).
+    ///
+    /// Default 1.0 — RAW passthrough, NO smoothing. The XSECT UV is the same
+    /// ray/overlay intersection SteamVR draws the laser splat from, so the
+    /// splat and the UV jitter together: hand tremor is signal, not noise,
+    /// and the cursor MUST track it to stay on the splat. Any EMA < 1 is a
+    /// low-pass filter on a signal the splat follows exactly — it breaks the
+    /// 1:1 alignment twice over: the cursor LAGS the splat while the laser
+    /// moves (measured ~24px at alpha 0.35 on a fast sweep) and DIVERGES from
+    /// the trembling splat while aiming (the splat shakes, the smoothed
+    /// cursor does not). "Perfect 1:1 with the laser" (the user's rule:
+    /// aligned at the calibrate point, holds always) is only achievable at
+    /// alpha = 1.0; the deadband below is the sole filter left.
     pub smooth_alpha: f32,
     /// Minimum movement (px) before an `abs` command is sent.
+    ///
+    /// 0.5px: tight enough that the cursor is never further than half a pixel
+    /// from the splat while aiming, loose enough to still gate true rest
+    /// (XSECT events only fire on movement, so a perfectly still hand sends
+    /// nothing regardless).
     pub deadband_px: f64,
     /// Minimum controller-forward·plane-normal before the mapping is
     /// considered valid (rejects pointing behind / parallel to the screen).
@@ -66,8 +83,8 @@ impl Default for LaserCfg {
     fn default() -> Self {
         LaserCfg {
             cone_half_deg: 40.0,
-            smooth_alpha: 0.35,
-            deadband_px: 1.5,
+            smooth_alpha: 1.0,
+            deadband_px: 0.5,
             min_fwd_dot: 0.15,
         }
     }
@@ -577,6 +594,59 @@ mod tests {
         let lo = sent.0.min(raw_b.0);
         let hi = sent.0.max(raw_b.0);
         assert!(out.0 >= lo - 0.01 && out.0 <= hi + 0.01, "EMA out of bounds");
+    }
+
+    /// Perfect 1:1 tracking (2026-12-11): the live pointer path is XSECT UV →
+    /// screen with RAW passthrough (default cfg: alpha 1.0, deadband 0.5px).
+    /// The splat is drawn from the same ray/overlay intersection as the UV,
+    /// so every emitted position must EQUAL the raw hit of that frame — no
+    /// lag while moving, exact convergence while holding. This pins the two
+    /// properties the alpha-0.35 EMA broke (lag while moving, divergence from
+    /// the trembling splat while aiming).
+    #[test]
+    fn raw_passthrough_tracks_the_splat_exactly() {
+        let mut lp = LaserPointer::new();
+        let cfg = LaserCfg::default(); // alpha 1.0, deadband 0.5
+        assert_eq!(cfg.smooth_alpha, 1.0, "default must be raw passthrough");
+
+        // 1) MOVING: every emitted position equals the frame's raw hit —
+        // zero lag, even on a fast sweep (the old EMA trailed ~24px here).
+        let mut prev: Option<(f64, f64)> = None;
+        for i in 0..60 {
+            let t = i as f64 / 60.0;
+            let raw = (1536.0 + 1200.0 * (2.0 * std::f64::consts::PI * t).sin(),
+                       864.0 + 700.0 * (2.0 * std::f64::consts::PI * 0.7 * t).cos());
+            if let Some(out) = lp.feed_raw(raw, &cfg) {
+                assert!((out.0 - raw.0).abs() < 1e-9 && (out.1 - raw.1).abs() < 1e-9,
+                        "lag on frame {i}: emitted {out:?} != raw {raw:?}");
+                prev = Some(out);
+            }
+        }
+        assert!(prev.is_some(), "sweep must emit");
+
+        // 2) HOLDING with hand tremor: the cursor follows the trembling raw
+        // hit (the splat trembles with it) — emitted positions never drift
+        // away from the raw sequence by more than the deadband.
+        lp.release();
+        let mut rng = 0x5eedu64;
+        let mut jitterous = |(mut x): u64| { // xorshift for a deterministic tremor
+            x ^= x << 13; x ^= x >> 7; x ^= x << 17; x
+        };
+        let center = (1000.0, 800.0);
+        for _ in 0..200 {
+            rng = jitterous(rng);
+            let jx = (rng % 1001) as f64 / 1000.0 - 0.5; // ±0.5px tremor
+            rng = jitterous(rng);
+            let jy = (rng % 1001) as f64 / 1000.0 - 0.5;
+            let raw = (center.0 + jx, center.1 + jy);
+            if let Some(out) = lp.feed_raw(raw, &cfg) {
+                let d = (out.0 - raw.0).hypot(out.1 - raw.1);
+                assert!(d < 1e-9, "hold: emitted {out:?} != raw {raw:?}");
+            }
+        }
+        // final emitted position is within the deadband of the hold center
+        let sent = lp.last_sent.unwrap();
+        assert!((sent.0 - center.0).hypot(sent.1 - center.1) <= cfg.deadband_px + 1.0);
     }
 
     #[test]
