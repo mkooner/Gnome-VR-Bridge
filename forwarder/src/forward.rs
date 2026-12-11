@@ -45,7 +45,8 @@ use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use openvr::{init as vr_init, ApplicationType, ControllerAxis, ControllerState,
-            System, TrackedControllerRole, TrackedDeviceIndex, TrackingUniverseOrigin};
+            System, TrackedControllerRole, TrackedDeviceClass, TrackedDeviceIndex,
+            TrackingUniverseOrigin};
 use openvr::system::{Event, EventInfo};
 
 // ---------------------------------------------------------------- config
@@ -646,11 +647,23 @@ pub fn run_forward() {
     // roles while the launcher preflight said "press its PS button").
     {
         let poses = sys.device_to_absolute_tracking_pose(TrackingUniverseOrigin::Standing, 0.0);
+        let cls = |i: Option<TrackedDeviceIndex>| -> &'static str {
+            match i.map(|i| sys.tracked_device_class(i)) {
+                Some(TrackedDeviceClass::Controller) => "controller",
+                Some(TrackedDeviceClass::HMD) => "hmd",
+                Some(TrackedDeviceClass::GenericTracker) => "tracker",
+                Some(TrackedDeviceClass::TrackingReference) => "tracking-ref",
+                Some(TrackedDeviceClass::DisplayRedirect) => "display",
+                Some(TrackedDeviceClass::Invalid) => "invalid",
+                None => "none",
+            }
+        };
         let rep = |i: Option<TrackedDeviceIndex>| -> String {
             match i.and_then(|ri| poses.get(ri.0 as usize)) {
-                Some(p) => format!("valid={} trk={} connected={}",
-                                   p.pose_is_valid(), trk_short(p), p.device_is_connected()),
-                None => "n/a".into(),
+                Some(p) => format!("valid={} trk={} connected={} class={}",
+                                   p.pose_is_valid(), trk_short(p),
+                                   p.device_is_connected(), cls(i)),
+                None => format!("n/a class={}", cls(i)),
             }
         };
         let hmd = match poses.first() {
@@ -739,8 +752,25 @@ pub fn run_forward() {
             let nl = sys.tracked_device_index_for_controller_role(TrackedControllerRole::LeftHand);
             let nr = sys.tracked_device_index_for_controller_role(TrackedControllerRole::RightHand);
             if nl != left || nr != right {
-                flog!("[forward] controller roles re-resolved: left {left:?} -> {nl:?}, \
-                       right {right:?} -> {nr:?}");
+                // Log the device CLASS with the identity: the 2026-12-10
+                // 16:41 session proved a one-shot query can pin the WRONG
+                // devices (the real controllers were added to the runtime
+                // 2 s after startup; the code kept reading stale slots all
+                // session). The class makes the journal prove what is read.
+                let cls = |i: Option<TrackedDeviceIndex>| -> &'static str {
+                    match i.map(|i| sys.tracked_device_class(i)) {
+                        Some(TrackedDeviceClass::Controller) => "controller",
+                        Some(TrackedDeviceClass::HMD) => "hmd",
+                        Some(TrackedDeviceClass::GenericTracker) => "tracker",
+                        Some(TrackedDeviceClass::TrackingReference) => "tracking-ref",
+                        Some(TrackedDeviceClass::DisplayRedirect) => "display",
+                        Some(TrackedDeviceClass::Invalid) => "invalid",
+                        None => "none",
+                    }
+                };
+                flog!("[forward] controller roles re-resolved: \
+                       left {left:?}({}) -> {nl:?}({}), right {right:?}({}) -> {nr:?}({})",
+                      cls(left), cls(nl), cls(right), cls(nr));
                 left = nl;
                 right = nr;
             }

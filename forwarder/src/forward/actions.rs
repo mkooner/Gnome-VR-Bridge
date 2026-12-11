@@ -38,8 +38,9 @@ use openvr::input::{VRActionHandle, VRActionSetHandle, VRActiveActionSet,
 use openvr::{Context, ControllerAxis, ControllerState, Input};
 use openvr_sys::VRActiveActionSet_t;
 
-/// k_ulInvalidInputValueHandle (openvr.h): "no device restriction".
-const NO_RESTRICT: VRInputValueHandle = VRInputValueHandle(0);
+/// Action-manifest registration happens in [`ActionReader::new`]; reads are
+/// restricted per hand (see the struct docs) — no device-restriction
+/// constant needed.
 
 /// Action manifest (embedded; written next to the executable at startup).
 /// Actions mirror the mapping engine's inputs: vector2 = sticks,
@@ -229,6 +230,14 @@ fn action_handle(input: &mut Input, name: &str) -> Result<VRActionHandle, String
 pub struct ActionReader {
     input: Input,
     active: VRActiveActionSet,
+    /// Per-hand input-source restrictors. The action set is `usage:
+    /// leftright` (per-hand actions); reading with k_ulInvalidInputSource
+    /// Restrict ("any device") is ambiguous with two hands/role devices
+    /// and can return a stale origin's data indefinitely (2026-12-10
+    /// sessions: action values frozen while the controllers were active).
+    /// Each action is read restricted to ITS hand's source.
+    src_left: VRInputValueHandle,
+    src_right: VRInputValueHandle,
     pointer: VRActionHandle,
     scroll: VRActionHandle,
     trigger_r: VRActionHandle,
@@ -251,6 +260,12 @@ impl ActionReader {
         let set: VRActionSetHandle = input
             .get_action_set_handle("/actions/main")
             .map_err(|e| format!("action set /actions/main: {e:?}"))?;
+        let src_right = input
+            .get_input_source_handle("/user/hand/right")
+            .map_err(|e| format!("input source /user/hand/right: {e:?}"))?;
+        let src_left = input
+            .get_input_source_handle("/user/hand/left")
+            .map_err(|e| format!("input source /user/hand/left: {e:?}"))?;
         let pointer = action_handle(&mut input, "/actions/main/in/pointer")?;
         let scroll = action_handle(&mut input, "/actions/main/in/scroll")?;
         let trigger_r = action_handle(&mut input, "/actions/main/in/trigger_r")?;
@@ -265,7 +280,8 @@ impl ActionReader {
             nPriority: 0, // default priority
         });
         Ok(ActionReader {
-            input, active, pointer, scroll, trigger_r, trigger_l, click_r, click_l,
+            input, active, src_left, src_right,
+            pointer, scroll, trigger_r, trigger_l, click_r, click_l,
         })
     }
 
@@ -276,17 +292,17 @@ impl ActionReader {
         let mut sets = [self.active];
         self.input.update_actions(&mut sets).ok()?;
         let p = self.input
-            .get_analog_action_data(self.pointer, NO_RESTRICT).ok()?;
+            .get_analog_action_data(self.pointer, self.src_right).ok()?;
         let s = self.input
-            .get_analog_action_data(self.scroll, NO_RESTRICT).ok()?;
+            .get_analog_action_data(self.scroll, self.src_left).ok()?;
         let tr = self.input
-            .get_analog_action_data(self.trigger_r, NO_RESTRICT).ok()?;
+            .get_analog_action_data(self.trigger_r, self.src_right).ok()?;
         let tl = self.input
-            .get_analog_action_data(self.trigger_l, NO_RESTRICT).ok()?;
+            .get_analog_action_data(self.trigger_l, self.src_left).ok()?;
         let cr = self.input
-            .get_digital_action_data(self.click_r, NO_RESTRICT).ok()?;
+            .get_digital_action_data(self.click_r, self.src_right).ok()?;
         let cl = self.input
-            .get_digital_action_data(self.click_l, NO_RESTRICT).ok()?;
+            .get_digital_action_data(self.click_l, self.src_left).ok()?;
         Some(ActionSample {
             pointer: ControllerAxis { x: p.0.x, y: p.0.y },
             scroll: ControllerAxis { x: s.0.x, y: s.0.y },
