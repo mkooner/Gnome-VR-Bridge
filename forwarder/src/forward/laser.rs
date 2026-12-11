@@ -146,11 +146,18 @@ pub fn raw_hit(yaw: Option<(f32, f32)>, ctl: &Mat34, phys_w: f64, phys_h: f64,
 
     // Cone → screen: full cone half-width maps to the full screen; the
     // vertical cone follows the screen aspect so pixels stay square.
+    //
+    // Clamp to W−1 / H−1, NOT W / H: the valid absolute-pointer range is
+    // [0, W) × [0, H) — Mutter APPLIES values < H (truncating to H−1) but
+    // DISCARDS events at exactly H and above (boundary mapped 2026-12-10:
+    // y=1727.9 → applied at 1727; y=1728.0 → discarded, pointer frozen at
+    // its previous position). Clamping inclusively made every aim at or
+    // beyond the bottom/right edge emit an undeliverable coordinate.
     let tan_cone = cfg.cone_half_deg.to_radians().tan() as f64;
     let tan_cone_v = tan_cone * (phys_h / phys_w);
     let x = (su / tan_cone * 0.5 + 0.5) * phys_w;
     let y = (0.5 - sv / tan_cone_v * 0.5) * phys_h;
-    Some((x.clamp(0.0, phys_w), y.clamp(0.0, phys_h)))
+    Some((x.clamp(0.0, phys_w - 1.0), y.clamp(0.0, phys_h - 1.0)))
 }
 
 /// Stateful laser pointer: remembers the last good head yaw, smooths hand
@@ -364,7 +371,31 @@ mod tests {
         let c = 40.0f32.to_radians().cos();
         let ctl = root_with_aim((0.0, -s, -c), (0.0, c, -s), (0.0, 1.4, 0.0));
         let (_x, y) = raw_hit(yaw_ahead(), &ctl, W, H, &cfg).unwrap();
-        assert_eq!(y, H, "y={y}");
+        // Clamp is EXCLUSIVE of the max: Mutter discards absolute events at
+        // exactly H and above (boundary mapped 2026-12-10), so the lowest
+        // deliverable position is H−1.
+        assert_eq!(y, H - 1.0, "y={y}");
+    }
+
+    #[test]
+    fn emitted_positions_are_always_deliverable() {
+        // Regression (2026-12-10 sweep): the valid absolute range is
+        // [0, W) × [0, H); an event at exactly W/H is DISCARDED by Mutter
+        // and the pointer freezes. No aim direction may ever emit one.
+        let cfg = LaserCfg::default();
+        let pitches = [-80.0f32, -40.0, -25.3, 0.0, 25.3, 40.0, 80.0];
+        let yaws = [-80.0f32, -40.0, 0.0, 40.0, 80.0];
+        for p in pitches {
+            for yw in yaws {
+                let (pr, yr) = (p.to_radians(), yw.to_radians());
+                let aim = (yr.sin() * pr.cos(), pr.sin(), -yr.cos() * pr.cos());
+                let ctl = root_with_aim(aim, (0.0, 1.0, 0.0), (0.0, 1.4, 0.0));
+                if let Some((x, y)) = raw_hit(yaw_ahead(), &ctl, W, H, &cfg) {
+                    assert!(x >= 0.0 && x < W, "x={x} not deliverable (aim {yw},{p})");
+                    assert!(y >= 0.0 && y < H, "y={y} not deliverable (aim {yw},{p})");
+                }
+            }
+        }
     }
 
     #[test]

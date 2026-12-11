@@ -1434,10 +1434,34 @@ mod tests {
 /// except the OpenVR pose feed itself.
 ///
 /// Exit 0 + "LASER-TEST OK" on success. Prints machine-readable lines:
+///   AIM yaw=<deg> pitch=<deg>
 ///   HIT x=<px> y=<px> screen=<w>x<h>
+/// Optional `--aim-yaw DEG --aim-pitch DEG` set the synthetic controller's
+/// AIM direction (default 20° right, 10° up) — tests/run-laser-vertical-
+/// sweep.sh drives the vertical range through the real pipeline.
 pub fn run_laser_test() {
     log::init();
     let do_click = std::env::args().any(|a| a == "--click");
+    let mut aim_yaw = 20f32;
+    let mut aim_pitch = 10f32;
+    {
+        let a: Vec<String> = std::env::args().collect();
+        for (i, arg) in a.iter().enumerate() {
+            if i + 1 >= a.len() {
+                continue;
+            }
+            if arg == "--aim-yaw" {
+                if let Ok(v) = a[i + 1].parse() {
+                    aim_yaw = v;
+                }
+            } else if arg == "--aim-pitch" {
+                if let Ok(v) = a[i + 1].parse() {
+                    aim_pitch = v;
+                }
+            }
+        }
+    }
+    println!("AIM yaw={aim_yaw:.1} pitch={aim_pitch:.1}");
     let sock = bridge_socket();
     let mut bridge = match BridgeClient::connect(&sock) {
         Ok(b) => b,
@@ -1464,13 +1488,13 @@ pub fn run_laser_test() {
         [0.0, 1.0, 0.0, 1.6],
         [0.0, 0.0, 1.0, 0.0],
     ];
-    // Right controller: AIM pointing 20° right (+X) and 10° up, at
-    // (0.2, 1.4, −0.3). The mapping consumes the AIM axis (driver chain:
-    // aim = root · X-rot(−39.4°)), so build the ROOT whose aim is this
-    // direction: root axes = the aim rotated back by the tilt around the
-    // right axis (inverse of aim = f·cos − u·sin).
-    let yaw = 20f32.to_radians();
-    let pitch = 10f32.to_radians();
+    // Right controller: AIM pointing `aim_yaw` right (+X) and `aim_pitch`
+    // up, at (0.2, 1.4, −0.3). The mapping consumes the AIM axis (driver
+    // chain: aim = root · X-rot(−39.4°)), so build the ROOT whose aim is
+    // this direction: root axes = the aim rotated back by the tilt around
+    // the right axis (inverse of aim = f·cos − u·sin).
+    let yaw = aim_yaw.to_radians();
+    let pitch = aim_pitch.to_radians();
     let aim = (yaw.sin() * pitch.cos(), pitch.sin(), -yaw.cos() * pitch.cos());
     // w = world-up component perpendicular to aim (fixes the roll)
     let mut w = (-aim.0 * aim.1, 1.0 - aim.1 * aim.1, -aim.2 * aim.1);
