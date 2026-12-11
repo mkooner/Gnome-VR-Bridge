@@ -833,6 +833,30 @@ pub fn run_forward() {
     let mut overlay_handles: Vec<u64> = Vec::new();
     let mut overlay_probe_at = Instant::now();
     let mut overlay_iface_warned = false;
+    // Raw event pump: the openvr crate's typed events DROP the payload of
+    // VREvent_OverlayCreated (539) — the very event that announces each
+    // overlay's handle when it is created (the desktop view included). The
+    // handle is what the geometry probe queries, so we pull raw VREvent_t
+    // ourselves and read data.overlay.overlayHandle off 539. Same runtime
+    // interface + same global event queue as ctx.system(), so this REPLACES
+    // (never doubles up with) the crate's poll_next_event. None ⇒ fall back
+    // to the crate pump and lose the 539 handles.
+    let raw_poll: Option<unsafe extern "C" fn(*mut openvr_sys::VREvent_t, u32) -> bool> = {
+        let mut name = Vec::from(b"FnTable:".as_ref());
+        name.extend_from_slice(openvr_sys::IVRSystem_Version);
+        let mut err = openvr_sys::EVRInitError_VRInitError_None;
+        let ptr = unsafe { openvr_sys::VR_GetGenericInterface(name.as_ptr() as *const i8, &mut err) }
+            as *const openvr_sys::VR_IVRSystem_FnTable;
+        if err == openvr_sys::EVRInitError_VRInitError_None && !ptr.is_null() {
+            // safety: the runtime owns this table for the process lifetime.
+            let table = unsafe { &*ptr };
+            table.PollNextEvent
+        } else {
+            flog!("[forward] raw event pump unavailable (err={err:?}) — using crate pump; \
+                  OverlayCreated(539) handles will be missed");
+            None
+        }
+    };
 
     // Pointer-probe thread: the beat's commanded-vs-applied readback runs
     // off the input loop — the loop never waits on the subprocess/D-Bus
@@ -980,7 +1004,35 @@ pub fn run_forward() {
 
         // ---- study logging (observational only; rate-limited so an event
         // flood can never contribute to log backpressure) ----
-        while let Some(ev) = sys.poll_next_event() {
+        loop {
+            // Event source: raw pump when available (reads the 539 payload),
+            // else the crate's typed pump. Exactly one runs per iteration —
+            // they share the runtime's global event queue.
+            let ev: EventInfo = match raw_poll {
+                Some(poll) => {
+                    let mut raw = std::mem::MaybeUninit::uninit();
+                    if !unsafe { poll(raw.as_mut_ptr(), std::mem::size_of::<openvr_sys::VREvent_t>() as u32) } {
+                        break;
+                    }
+                    let raw = unsafe { raw.assume_init() };
+                    // OverlayCreated (539) carries the new overlay's handle —
+                    // the crate drops this payload, so read it here. This is
+                    // how the desktop view's handle is captured even if it
+                    // never receives laser focus.
+                    if raw.eventType == openvr_sys::EVREventType_VREvent_OverlayCreated as u32 {
+                        let h = unsafe { raw.data.overlay.overlayHandle };
+                        if h != 0 && !overlay_handles.contains(&h) {
+                            overlay_handles.push(h);
+                            flog!("[forward] OVERLAY SEEN: handle={h} (created/539) — added to geometry probe");
+                        }
+                    }
+                    EventInfo::from(raw)
+                }
+                None => match sys.poll_next_event() {
+                    Some(ev) => ev,
+                    None => break,
+                },
+            };
             // Collect overlay handles regardless of the study filter/limiter
             // (the geometry probe needs every one).
             if let Event::OverlayFocusChanged(ov) = &ev.event {
