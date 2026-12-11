@@ -354,7 +354,11 @@ impl Default for CalibCfg {
         CalibCfg {
             min_window: std::time::Duration::from_millis(1500),
             stable_for: std::time::Duration::from_millis(800),
-            max_window: std::time::Duration::from_secs(5),
+            // Forgiving force-advance: the user may still be settling into the
+            // headset when calibration starts. Stability (stable_for) acquires
+            // the anchor early (~2.3 s) when they hold still; this is only the
+            // no-stability ceiling so a missed aim fails instead of hanging.
+            max_window: std::time::Duration::from_secs(10),
             stable_uv_eps: 0.004,
             min_hits: 5,
             min_sep_uv: 0.01,
