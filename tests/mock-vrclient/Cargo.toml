@@ -1,0 +1,17 @@
+[package]
+name = "vrclient-mock"
+version = "0.1.0"
+edition = "2021"
+description = "Mock OpenVR runtime for gnome-vr-bridge effect-level simulation (no SteamVR/VR hardware)"
+
+[lib]
+name = "vrclient"
+crate-type = ["cdylib"]
+
+[dependencies]
+# EXACT pin: the ABI types must match the ones vr-forward was compiled
+# against (the forwarder's lockfile pins 2.1.4).
+openvr_sys = "=2.1.4"
+
+[profile.release]
+panic = "abort"

@@ -200,19 +200,65 @@ re-derived independently in python.
 ## 9. Remaining — NOT VERIFIED (needs a live VR session; user launches SteamVR)
 
 The no-VR proof covers stages 1–10 with synthetic poses through the real
-binary and real daemon. The single unproven link remains the live OpenVR
-pose feed (real controller poses through the fixed binary):
+binary and real daemon. **Section 10 (added later the same day) closed the
+live-loop gap with a full-loop mock-runtime simulation**; what remains is
+only the physical layer: the real SteamVR runtime + real PSVR2 controllers.
 
 | Live test | Status |
 |-----------|--------|
-| Move left/right/up/down with the controller | **NOT VERIFIED** (computation-level equivalent: PASS above) |
-| Diagonal movement, both axes simultaneously | **NOT VERIFIED** (equivalent: PASS) |
-| Reach all four edges with the controller | **NOT VERIFIED** (edge math + clamp: PASS) |
-| Circles / rapid movement, no dropped coords | **NOT VERIFIED** |
-| Click after movement lands at pointer | **NOT VERIFIED** (no-VR click test: PASS) |
+| Move left/right/up/down with the controller | **NOT VERIFIED** with real hardware (simulation: PASS; computation-level: PASS) |
+| Diagonal movement, both axes simultaneously | **NOT VERIFIED** with real hardware (simulation: PASS) |
+| Reach all four edges with the controller | **NOT VERIFIED** with real hardware (simulation incl. clamps: PASS) |
+| Circles / rapid movement, no dropped coords | **NOT VERIFIED** with real hardware (simulation circle: PASS) |
+| Click after movement lands at pointer | **NOT VERIFIED** with real hardware (e2e click-position: PASS; simulation click-delivery: PASS) |
 | Physical mouse still controls the same pointer | **NOT VERIFIED** in VR session (shared-pointer architecture unchanged) |
 
 What the next session's journal must show: beats with `laser=(x,y)` where
 **y changes** with vertical controller movement, `dabs` tracking `laser=`,
 and no `laser=(x,0)` saturation while aiming at the monitor. If any stage
 misbehaves, the beat line + study pose lines pinpoint it in our code.
+
+## 10. Full-loop simulation — mock OpenVR runtime (no SteamVR, no VR hardware)
+
+`tests/run-vr-simulation.sh` + `tests/mock-vrclient/` + `tests/vr-sim-analysis.py`.
+
+**Method.** The openvr_sys static loader inside the REAL vr-forward binary
+dlopens `$VR_OVERRIDE/bin/linux64/vrclient.so` and calls
+`VRClientCoreFactory` (openvr_api_public.cpp:111-170). The mock implements
+exactly that contract — IVRClientCore + IVRSystem/IVRInput function tables
+(ABI types from the same pinned openvr_sys 2.1.4) — serving a scripted
+PSVR2-style session. Everything downstream is real: the real forwarder live
+loop (roles, preflight, action reader, aim-corrected laser math,
+serialization, socket), the real daemon, EIS, Mutter; the GNOME pointer is
+sampled via the diagnostics D-Bus every 0.2 s and audited continuously
+against the scripted aim (mirror implementation in the analysis).
+
+**Scripted session (~36 s).** Center hold → horizontal sweep (±25°) →
+vertical sweep (±20°) → circle (18°) → two diagonal holds → top/bottom edge
+holds (±24°) → beyond-cone left/right clamps (±45°) → center recovery with
+a trigger pulse (click). Right-controller role index flips 2→3 at t=3 s.
+Root poses are built by inverting the driver's 39.4° aim tilt, so the
+forwarder's `aim_forward` correction maps them to the intended screen
+coordinates.
+
+**Result — VERDICT: VR CONTROLLER AND GNOME POINTER ALWAYS IN SYNC**
+(continuous audit, 197 pointer samples):
+
+| Check | Result |
+|-------|--------|
+| Hold convergence (8 holds: center, 2 diagonals, 2 edges, 2 cone clamps, recovery) | **PASS** — max dev ≤ 1.0 px (pointer at the exact expected coordinates) |
+| Horizontal sweep | **PASS** — max dev 22.5 px @ 835 px/s (EMA-lag budget 86.8), full x-range |
+| Vertical sweep | **PASS** — max dev 20.7 px @ 668 px/s, full y-range |
+| Circle | **PASS** — max dev 18.2 px, both axes |
+| Stall window (divergence > 120 px ≥ 1.5 s — the frozen-pointer signature) | **PASS** — none |
+| Drift (2nd-half vs 1st-half median dev) | **PASS** — 12.4 px → 1.0 px (converging) |
+| Click during trigger pulse | **PASS** — daemon clicks +2 |
+| Live-loop Y variation (beats `laser=`) | **PASS** — y 861..1432, x 1021..3071 (the original bug: y constant 0) |
+| Journal markers | preflight / LASER mode / INPUT CONFIRMED / role re-resolve 2→3 / zero WARNINGs — **all PASS** |
+
+The residual ~20 px during fast motion is the EMA smoothing lag (α=0.35,
+by design — jitter suppression); holds converge to ≤1 px, and the lag
+budget scales with aim speed. The mock harness also proved the mock itself
+twice over (a C++ vptr double-dereference bug in the first mock version
+segfaulted the forwarder — fixed by the vtable layout; documented in the
+mock's source comments as ABI lessons).
