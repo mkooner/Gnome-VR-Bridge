@@ -1025,6 +1025,10 @@ pub fn run_forward() {
     let mut last_ctl_read = Instant::now() - Duration::from_secs(1);
     let mut prev_hide_vr = false;
     let mut last_calibrate_req = false;
+    // Last dial-in offset applied — a change forces an immediate re-emit so
+    // the arrow responds in real time even with a still hand (the deadband
+    // would otherwise suppress the send and hide the offset change).
+    let mut prev_offset = (0.0f64, 0.0f64);
 
     // Probe-driven laser→pointer calibration ("two cursors, one spot"). A
     // stored calibration (laser-calibration.json) makes the XSECT probe's UV
@@ -1291,6 +1295,22 @@ pub fn run_forward() {
                         .step(hm, cm, sw, sh, &laser_cfg)
                         .map(|(x, y)| (x + ctl_ox, y + ctl_oy)),
                 };
+                // Offset dial-in changed → force an immediate re-emit so the
+                // arrow responds in real time. Without this the deadband would
+                // suppress the `abs` while the hand is still and the offset
+                // change would be invisible until the controller moved (the
+                // deadband references the pre-offset position, so a still hand
+                // never re-sends). force_emit refreshes last_sent, so the next
+                // frame's deadband is consistent.
+                if (ctl_ox, ctl_oy) != prev_offset {
+                    prev_offset = (ctl_ox, ctl_oy);
+                    if let Some(s) = laser_ptr.force_emit() {
+                        laser_hit = Some((s.0 + ctl_ox, s.1 + ctl_oy));
+                        flog!("[forward] OFFSET-CHANGE → ({ctl_ox:.1},{ctl_oy:.1}): \
+                               forced abs ({:.0},{:.0}) — arrow stepped in real time",
+                              s.0 + ctl_ox, s.1 + ctl_oy);
+                    }
+                }
             } else {
                 laser_ptr.invalid_streak += 1;
                 prev_ctl_mat = None;

@@ -272,6 +272,22 @@ impl LaserPointer {
             self.snapped = false;
         }
     }
+
+    /// Force-emit the current smoothed position, bypassing the deadband.
+    ///
+    /// Used when the dial-in offset changes: the deadband would otherwise
+    /// suppress the `abs` while the hand is still, so the offset change would
+    /// be invisible until the controller moved. Forcing a re-send makes the
+    /// offset respond immediately (the arrow steps by the offset delta even
+    /// with a perfectly still hand). Returns the pre-offset position (the
+    /// caller applies the offset) and refreshes `last_sent` so the next
+    /// frame's deadband references this position.
+    pub fn force_emit(&mut self) -> Option<(f64, f64)> {
+        let s = self.smoothed.or(self.last_hit)?;
+        self.last_sent = Some(s);
+        self.last_sent_at = Some(std::time::Instant::now());
+        Some(s)
+    }
 }
 
 #[cfg(test)]
@@ -634,5 +650,28 @@ mod tests {
         let tan_cone_v = cfg.cone_half_deg.to_radians().tan() as f64 * (H / W);
         assert!(0.5 - raw_low_sv / tan_cone_v * 0.5 < 0.15,
                 "sanity: raw-forward mapping was near the top edge");
+    }
+
+    /// force_emit bypasses the deadband: with a still hand the normal step is
+    /// suppressed, but an offset-dial change must still move the arrow. This
+    /// is what makes "change the offset → cursors separate in real time" work
+    /// even when the controller is held perfectly still.
+    #[test]
+    fn force_emit_bypasses_deadband() {
+        let mut lp = LaserPointer::new();
+        let cfg = LaserCfg { smooth_alpha: 1.0, deadband_px: 50.0, ..Default::default() };
+        let hmd = ident((0.0, 1.6, 0.0));
+        let ctl = ident((0.2, 1.4, -0.3));
+        // first step sends (last_sent was None → moved)
+        let first = lp.step(Some(&hmd), &ctl, W, H, &cfg).expect("first send");
+        // identical pose again: the 50 px deadband blocks a still hand
+        assert!(lp.step(Some(&hmd), &ctl, W, H, &cfg).is_none(),
+                "deadband suppresses a still hand");
+        // force_emit cuts through the deadband and returns the current spot
+        let forced = lp.force_emit().expect("force_emit returns a position");
+        assert!((forced.0 - first.0).abs() < 0.01 && (forced.1 - first.1).abs() < 0.01,
+                "force_emit returns the current position ({forced:?} vs {first:?})");
+        // …and refreshes last_sent so the next deadband is consistent
+        assert_eq!(lp.last_sent, Some(forced));
     }
 }
