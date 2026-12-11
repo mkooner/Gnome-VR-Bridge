@@ -1029,6 +1029,12 @@ pub fn run_forward() {
     // the arrow responds in real time even with a still hand (the deadband
     // would otherwise suppress the send and hide the offset change).
     let mut prev_offset = (0.0f64, 0.0f64);
+    // Trigger-readability diagnostic throttle: proves the physical trigger
+    // reaches the action API (even below the click threshold) so a "VR can't
+    // click" report can be split into "trigger never read" vs "click sent but
+    // not landing".
+    let mut last_trig_log = Instant::now() - Duration::from_secs(1);
+    let mut max_trig_seen = 0.0f32;
 
     // Probe-driven laser→pointer calibration ("two cursors, one spot"). A
     // stored calibration (laser-calibration.json) makes the XSECT probe's UV
@@ -1127,6 +1133,24 @@ pub fn run_forward() {
                 right.and_then(|i| sys.controller_state(i)),
             ),
         };
+
+        // Trigger-readability diagnostic: the moment the physical trigger
+        // produces ANY signal (>0.1, well below the 0.55 click threshold),
+        // log it (rate-limited) + track the session max. If the user pulls the
+        // trigger and this never fires, the trigger action is not reaching the
+        // API (binding/action problem); if it fires but no CLICK EDGE follows,
+        // the pull is below threshold or the click chain downstream is at fault.
+        if let Some(s) = &action_sample {
+            let tr = s.trigger_r.abs().max(s.trigger_l.abs());
+            if tr > max_trig_seen {
+                max_trig_seen = tr;
+            }
+            if tr > 0.1 && now.duration_since(last_trig_log) >= Duration::from_millis(500) {
+                last_trig_log = now;
+                flog!("[forward] TRIGGER SEEN: r={:.2} l={:.2} (max so far {:.2}, click needs >0.55)",
+                      s.trigger_r, s.trigger_l, max_trig_seen);
+            }
+        }
 
         // ---- controller roles: re-resolve every second (my code must not
         // trust a stale index — devices can appear/disappear mid-session;

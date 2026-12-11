@@ -70,6 +70,13 @@ pub struct EisSession {
     pointer_abs: Option<Device>,
     keyboard: Option<Device>,
 
+    /// Which pointer device received the LAST motion (true = absolute, the
+    /// laser's device; false = relative, the stick's). Buttons/scroll must go
+    /// to the SAME device that drives the visible cursor, or a VR click lands
+    /// on a different pointer than the one the laser moved (the "VR cursor can
+    ///'t click" regression: laser → abs device, clicks → rel device).
+    last_motion_abs: bool,
+
     emulate_seq: u32,
     session_started: Option<Instant>,
     connecting_since: Option<Instant>,
@@ -85,6 +92,89 @@ struct Device {
     ptr: *mut EisDevice,
     ready: bool,
     name: String,
+    /// Bitmask of `EI_DEVICE_CAP_*` capabilities Mutter granted this device
+    /// (queried at add time). Mutter decides per-device which capabilities
+    /// exist, and libei DROPS events sent through a device that lacks the
+    /// capability ("treated as client bug" — libei.h seat-capability docs).
+    /// Buttons/scroll must therefore only go to devices that actually carry
+    /// the cap — the 2026-12-11 "VR cursor can't click" diagnosis: the
+    /// relative pointer often lacks BUTTON while the absolute one has it.
+    caps: u32,
+}
+
+/// Query every capability Mutter grants a device (one FFI call per cap; the
+/// seat only ever has the capabilities we bound at seat-connect).
+unsafe fn query_caps(d: *mut EisDevice) -> u32 {
+    let mut caps = 0u32;
+    for cap in [
+        EI_DEVICE_CAP_POINTER,
+        EI_DEVICE_CAP_POINTER_ABSOLUTE,
+        EI_DEVICE_CAP_KEYBOARD,
+        EI_DEVICE_CAP_TOUCH,
+        EI_DEVICE_CAP_SCROLL,
+        EI_DEVICE_CAP_BUTTON,
+        EI_DEVICE_CAP_TEXT,
+    ] {
+        if cap_bool(ei_device_has_capability(d, cap)) {
+            caps |= cap;
+        }
+    }
+    caps
+}
+
+/// Readable capability list for logs, e.g. `ptr+abs+btn+scroll`.
+fn fmt_caps(caps: u32) -> String {
+    const TAGS: [(u32, &str); 7] = [
+        (EI_DEVICE_CAP_POINTER, "ptr"),
+        (EI_DEVICE_CAP_POINTER_ABSOLUTE, "abs"),
+        (EI_DEVICE_CAP_KEYBOARD, "kb"),
+        (EI_DEVICE_CAP_TOUCH, "touch"),
+        (EI_DEVICE_CAP_SCROLL, "scroll"),
+        (EI_DEVICE_CAP_BUTTON, "btn"),
+        (EI_DEVICE_CAP_TEXT, "text"),
+    ];
+    let parts: Vec<&str> = TAGS.iter()
+        .filter(|(bit, _)| caps & bit != 0)
+        .map(|(_, tag)| *tag)
+        .collect();
+    if parts.is_empty() {
+        String::from("none")
+    } else {
+        parts.join("+")
+    }
+}
+
+/// Pure routing decision (unit-testable): pick a ready pointer device that
+/// actually carries `cap`. Prefers the device that received the last motion
+/// (so button/scroll state follows the visible cursor's driver), then falls
+/// back to the other pointer — Mutter often grants BUTTON only on the
+/// absolute pointer while the relative one drives stick motion, and libei
+/// drops events sent through a device lacking the cap. Returns
+/// (device, slot tag) or None when no candidate qualifies.
+fn pick_cap_pointer(
+    last_motion_abs: bool,
+    abs: Option<&Device>,
+    rel: Option<&Device>,
+    cap: u32,
+) -> Option<(*mut EisDevice, &'static str)> {
+    let (first, first_tag) = if last_motion_abs {
+        (abs, "abs")
+    } else {
+        (rel, "rel")
+    };
+    let (second, second_tag) = if last_motion_abs {
+        (rel, "rel")
+    } else {
+        (abs, "abs")
+    };
+    for (dev, tag) in [(first, first_tag), (second, second_tag)] {
+        if let Some(d) = dev {
+            if d.ready && d.caps & cap != 0 {
+                return Some((d.ptr, tag));
+            }
+        }
+    }
+    None
 }
 
 // Safety: libei/oeffis objects are thread-confined; the bridge uses them only
@@ -106,6 +196,10 @@ impl EisSession {
             pointer: None,
             pointer_abs: None,
             keyboard: None,
+            // The laser (absolute) is the primary VR input mode, so clicks
+            // default to the absolute device until a relative (stick) motion
+            // says otherwise.
+            last_motion_abs: true,
             emulate_seq: 0,
             session_started: None,
             connecting_since: None,
@@ -302,16 +396,23 @@ impl EisSession {
                     return Ok(());
                 }
                 let name = c_str_to_string(ei_device_get_name(d));
-                let has_abs = cap_bool(ei_device_has_capability(d, EI_DEVICE_CAP_POINTER_ABSOLUTE));
-                let has_ptr = cap_bool(ei_device_has_capability(d, EI_DEVICE_CAP_POINTER));
-                let has_kb = cap_bool(ei_device_has_capability(d, EI_DEVICE_CAP_KEYBOARD));
-                self.log(&format!("device added '{name}' abs={has_abs} ptr={has_ptr} kb={has_kb}"));
+                // Query EVERY capability Mutter grants: it decides per-device
+                // which exist, and events through a device lacking one are
+                // dropped. The caps= log is the ground truth for diagnosing
+                // "VR clicks do nothing" (which device can actually click).
+                let caps = query_caps(d);
+                let has_abs = caps & EI_DEVICE_CAP_POINTER_ABSOLUTE != 0;
+                let has_ptr = caps & EI_DEVICE_CAP_POINTER != 0;
+                let has_kb = caps & EI_DEVICE_CAP_KEYBOARD != 0;
+                self.log(&format!(
+                    "device added '{name}' caps={} abs={has_abs} ptr={has_ptr} kb={has_kb}",
+                    fmt_caps(caps)));
                 if has_abs && self.pointer_abs.is_none() {
-                    self.pointer_abs = Some(Device { ptr: d, ready: false, name: name.clone() });
+                    self.pointer_abs = Some(Device { ptr: d, ready: false, name: name.clone(), caps });
                 } else if has_ptr && self.pointer.is_none() {
-                    self.pointer = Some(Device { ptr: d, ready: false, name: name.clone() });
+                    self.pointer = Some(Device { ptr: d, ready: false, name: name.clone(), caps });
                 } else if has_kb && self.keyboard.is_none() {
-                    self.keyboard = Some(Device { ptr: d, ready: false, name });
+                    self.keyboard = Some(Device { ptr: d, ready: false, name, caps });
                 }
             }
             EI_EVENT_DEVICE_REMOVED => {
@@ -418,8 +519,33 @@ impl EisSession {
         self.pointer_abs.as_ref().filter(|d| d.ready).map(|d| d.ptr)
     }
 
-    fn any_pointer(&self) -> Option<*mut EisDevice> {
-        self.rel_pointer().or_else(|| self.abs_pointer())
+    /// A ready pointer device that can send BUTTON events. libei drops button
+    /// events sent through a device without EI_DEVICE_CAP_BUTTON, so a click
+    /// requires one — see `pick_cap_pointer` for the preference/fallback
+    /// rules. The Err message is self-diagnosing (points at the caps log).
+    fn button_device(&self) -> Result<(*mut EisDevice, &'static str), String> {
+        pick_cap_pointer(
+            self.last_motion_abs,
+            self.pointer_abs.as_ref(),
+            self.pointer.as_ref(),
+            EI_DEVICE_CAP_BUTTON,
+        )
+        .ok_or_else(|| String::from(
+            "no ready pointer device with BUTTON capability — \
+             check 'device added ... caps=' log for what Mutter granted"))
+    }
+
+    /// Same as `button_device` but for SCROLL-capable devices.
+    fn scroll_device(&self) -> Result<(*mut EisDevice, &'static str), String> {
+        pick_cap_pointer(
+            self.last_motion_abs,
+            self.pointer_abs.as_ref(),
+            self.pointer.as_ref(),
+            EI_DEVICE_CAP_SCROLL,
+        )
+        .ok_or_else(|| String::from(
+            "no ready pointer device with SCROLL capability — \
+             check 'device added ... caps=' log for what Mutter granted"))
     }
 
     fn kb(&self) -> Option<*mut EisDevice> {
@@ -438,6 +564,7 @@ impl EisSession {
             ei_device_pointer_motion(d, dx, dy);
             ei_device_frame(d, self.now());
         }
+        self.last_motion_abs = false;
         self.stats.motions += 1;
         Ok(())
     }
@@ -448,18 +575,21 @@ impl EisSession {
             ei_device_pointer_motion_absolute(d, x, y);
             ei_device_frame(d, self.now());
         }
+        self.last_motion_abs = true;
         self.stats.motions += 1;
         self.last_abs = Some((x, y, Instant::now()));
         Ok(())
     }
 
     pub fn click(&mut self, button: u32) -> Result<(), String> {
-        let d = self.any_pointer().ok_or("no pointer device")?;
+        let (d, tag) = self.button_device()?;
         unsafe {
             ei_device_button_button(d, button, as_c_bool(true));
             ei_device_button_button(d, button, as_c_bool(false));
             ei_device_frame(d, self.now());
         }
+        eprintln!("[bridge][eis] click btn=0x{:x} on {} pointer — injected",
+                  button, tag);
         self.stats.clicks += 1;
         Ok(())
     }
@@ -468,22 +598,26 @@ impl EisSession {
     /// Pair with `button_up`; a client that dies while holding is cleaned up
     /// by the per-client held-button tracking (R6-style) on disconnect.
     pub fn button_down(&mut self, button: u32) -> Result<(), String> {
-        let d = self.any_pointer().ok_or("no pointer device")?;
+        let (d, tag) = self.button_device()?;
         unsafe {
             ei_device_button_button(d, button, as_c_bool(true));
             ei_device_frame(d, self.now());
         }
+        eprintln!("[bridge][eis] button DOWN btn=0x{:x} on {} pointer",
+                  button, tag);
         self.stats.buttons += 1;
         Ok(())
     }
 
     /// Release a previously held pointer button.
     pub fn button_up(&mut self, button: u32) -> Result<(), String> {
-        let d = self.any_pointer().ok_or("no pointer device")?;
+        let (d, tag) = self.button_device()?;
         unsafe {
             ei_device_button_button(d, button, as_c_bool(false));
             ei_device_frame(d, self.now());
         }
+        eprintln!("[bridge][eis] button UP btn=0x{:x} on {} pointer",
+                  button, tag);
         self.stats.buttons += 1;
         Ok(())
     }
@@ -491,12 +625,13 @@ impl EisSession {
     /// Scroll by wheel steps (positive = down). Converted to libei-legal
     /// discrete values (±120 per step).
     pub fn scroll(&mut self, steps: i32) -> Result<(), String> {
-        let d = self.any_pointer().ok_or("no pointer device")?;
+        let (d, tag) = self.scroll_device()?;
         let discrete = steps.wrapping_mul(120);
         unsafe {
             ei_device_scroll_discrete(d, 0, discrete);
             ei_device_frame(d, self.now());
         }
+        eprintln!("[bridge][eis] scroll {steps} on {} pointer — injected", tag);
         self.stats.scrolls += 1;
         Ok(())
     }
@@ -613,5 +748,87 @@ impl EisSession {
         self.last_error = msg.to_string();
         self.stats.errors += 1;
         eprintln!("[bridge][eis] ERROR: {msg}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dev(caps: u32, ready: bool) -> Device {
+        Device {
+            ptr: 0x1 as *mut EisDevice,
+            ready,
+            name: String::from("test"),
+            caps,
+        }
+    }
+
+    const PTR_BTN: u32 = EI_DEVICE_CAP_POINTER | EI_DEVICE_CAP_BUTTON;
+
+    #[test]
+    fn prefers_last_motion_device_when_both_have_button() {
+        let a = dev(PTR_BTN, true);
+        let r = dev(PTR_BTN, true);
+        let (d, tag) = pick_cap_pointer(true, Some(&a), Some(&r), EI_DEVICE_CAP_BUTTON)
+            .expect("abs has button");
+        assert_eq!(tag, "abs");
+        assert_eq!(d, a.ptr);
+        let (_, tag) = pick_cap_pointer(false, Some(&a), Some(&r), EI_DEVICE_CAP_BUTTON)
+            .expect("rel has button");
+        assert_eq!(tag, "rel");
+    }
+
+    #[test]
+    fn falls_back_to_other_pointer_when_preferred_lacks_button() {
+        // The 2026-12-11 "VR can't click" case: laser drives the abs device,
+        // but Mutter granted BUTTON only on ... either one. Clicks must find
+        // the BUTTON-capable device regardless of which one moved last.
+        let a_no_btn = dev(EI_DEVICE_CAP_POINTER | EI_DEVICE_CAP_POINTER_ABSOLUTE, true);
+        let r_btn = dev(PTR_BTN, true);
+        let (d, tag) = pick_cap_pointer(true, Some(&a_no_btn), Some(&r_btn),
+                                        EI_DEVICE_CAP_BUTTON)
+            .expect("rel fallback has button");
+        assert_eq!(tag, "rel");
+        assert_eq!(d, r_btn.ptr);
+    }
+
+    #[test]
+    fn no_button_capable_device_yields_none() {
+        let a = dev(EI_DEVICE_CAP_POINTER | EI_DEVICE_CAP_POINTER_ABSOLUTE, true);
+        let r = dev(EI_DEVICE_CAP_POINTER, true);
+        assert!(pick_cap_pointer(true, Some(&a), Some(&r), EI_DEVICE_CAP_BUTTON).is_none());
+    }
+
+    #[test]
+    fn not_ready_device_is_skipped() {
+        let a_paused = dev(PTR_BTN, false);
+        let r = dev(PTR_BTN, true);
+        let (_, tag) = pick_cap_pointer(true, Some(&a_paused), Some(&r),
+                                        EI_DEVICE_CAP_BUTTON)
+            .expect("ready rel fallback");
+        assert_eq!(tag, "rel");
+        assert!(pick_cap_pointer(true, Some(&a_paused), None, EI_DEVICE_CAP_BUTTON).is_none());
+    }
+
+    #[test]
+    fn scroll_cap_routed_independently() {
+        let a = dev(EI_DEVICE_CAP_POINTER | EI_DEVICE_CAP_SCROLL, true);
+        let r = dev(EI_DEVICE_CAP_POINTER, true);
+        let (_, tag) = pick_cap_pointer(false, Some(&a), Some(&r), EI_DEVICE_CAP_SCROLL)
+            .expect("abs has scroll");
+        assert_eq!(tag, "abs");
+        // ... but not for buttons:
+        assert!(pick_cap_pointer(false, Some(&a), Some(&r), EI_DEVICE_CAP_BUTTON).is_none());
+    }
+
+    #[test]
+    fn caps_log_format() {
+        assert_eq!(fmt_caps(0), "none");
+        assert_eq!(fmt_caps(EI_DEVICE_CAP_POINTER | EI_DEVICE_CAP_BUTTON), "ptr+btn");
+        assert_eq!(
+            fmt_caps(EI_DEVICE_CAP_POINTER | EI_DEVICE_CAP_POINTER_ABSOLUTE
+                     | EI_DEVICE_CAP_SCROLL | EI_DEVICE_CAP_BUTTON),
+            "ptr+abs+scroll+btn");
     }
 }
