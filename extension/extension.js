@@ -157,6 +157,13 @@ const BridgeIndicator = GObject.registerClass({
         this._props = null;
         this._debugOn = false;
 
+        // laser dial-in controls — persisted to laser-control.json, read live
+        // by the forwarder (offset slides the GNOME pointer onto the laser;
+        // hide asks SteamVR to drop its laser splat). Daemon-independent.
+        this._laserOffsetX = 0;
+        this._laserOffsetY = 0;
+        this._hideVrCursor = false;
+
         // supervisor state
         this._spawned = false;       // true when WE spawned the daemon
         this._daemonProc = null;     // Gio.Subprocess handle (spawned only)
@@ -175,6 +182,7 @@ const BridgeIndicator = GObject.registerClass({
         this._icon.opacity = 90; // dimmed until the first successful poll
 
         this._buildMenu();
+        this._loadLaserControl();
         this._connectProxies();
         this._startDiagnostics();
     }
@@ -213,6 +221,32 @@ const BridgeIndicator = GObject.registerClass({
             this._reconnect();
         });
         this.menu.addMenuItem(this._reconnectItem);
+
+        // ---- laser dial-in (offset + hide) ----
+        // Written to laser-control.json for the forwarder; independent of the
+        // daemon's running state, so these stay live even when it is down.
+        this._offsetSub = new PopupMenu.PopupSubMenuMenuItem(_('Laser offset…'));
+        this.menu.addMenuItem(this._offsetSub);
+
+        this._offsetLabelItem = new PopupMenu.PopupMenuItem('');
+        this._offsetLabelItem.label.add_style_class_name('gvrb-dim');
+        this._offsetSub.menu.addMenuItem(this._offsetLabelItem);
+
+        const step = 5;
+        const addStep = (txt, fn) => {
+            const it = new PopupMenu.PopupMenuItem(txt);
+            it.connect('activate', fn);
+            this._offsetSub.menu.addMenuItem(it);
+        };
+        addStep(_('Offset X  −'), () => this._adjustOffset('x', -step));
+        addStep(_('Offset X  +'), () => this._adjustOffset('x', step));
+        addStep(_('Offset Y  −'), () => this._adjustOffset('y', -step));
+        addStep(_('Offset Y  +'), () => this._adjustOffset('y', step));
+        addStep(_('Reset offset'), () => this._resetOffset());
+
+        this._hideCursorItem = new PopupMenu.PopupMenuItem(_('Hide VR cursor'));
+        this._hideCursorItem.connect('activate', () => this._toggleHideCursor());
+        this.menu.addMenuItem(this._hideCursorItem);
 
         // refresh the debug state whenever the menu opens (it can change
         // outside the extension, e.g. via busctl)
@@ -411,6 +445,103 @@ const BridgeIndicator = GObject.registerClass({
                 this._showNotRunning();
         }
         // the next poll (~2 s) will refresh the real state
+    }
+
+    // ---- laser dial-in controls (offset + hide) ----
+    //
+    // Persisted to $XDG_RUNTIME_DIR/gnome-vr-bridge/laser-control.json and
+    // re-read live by the forwarder. A side channel on purpose: the daemon
+    // stays untouched and the values survive reboots. (File APIs verified
+    // against this shell's gjs: replace_contents / load_contents.)
+
+    _ctlPath() {
+        const dir = GLib.get_user_runtime_dir();
+        if (!dir)
+            return null;
+        return GLib.build_filenamev(
+            [dir, 'gnome-vr-bridge', 'laser-control.json']);
+    }
+
+    _loadLaserControl() {
+        const path = this._ctlPath();
+        if (!path)
+            return;
+        try {
+            const [ok, contents] =
+                Gio.File.new_for_path(path).load_contents(null);
+            if (ok && contents) {
+                let text = '';
+                for (let i = 0; i < contents.length; i++)
+                    text += String.fromCharCode(contents[i]);
+                const obj = JSON.parse(text);
+                this._laserOffsetX = Number(obj.offset_x) || 0;
+                this._laserOffsetY = Number(obj.offset_y) || 0;
+                this._hideVrCursor = Boolean(obj.hide_vr_cursor);
+            }
+        } catch (e) {
+            // missing/malformed → keep defaults
+        }
+        this._updateLaserControlLabel();
+    }
+
+    _writeLaserControl() {
+        const path = this._ctlPath();
+        if (!path)
+            return;
+        const data = JSON.stringify({
+            offset_x: this._laserOffsetX,
+            offset_y: this._laserOffsetY,
+            hide_vr_cursor: this._hideVrCursor,
+        });
+        try {
+            const file = Gio.File.new_for_path(path);
+            const parent = file.get_parent();
+            if (parent && !parent.query_exists(null))
+                parent.make_directory_with_parents(null);
+            // ASCII-safe string → bytes (the JSON payload is pure ASCII)
+            const bytes = new Uint8Array(data.length);
+            for (let i = 0; i < data.length; i++)
+                bytes[i] = data.charCodeAt(i);
+            file.replace_contents(bytes, null, false,
+                Gio.FileCreateFlags.REPLACE_DESTINATION, null);
+        } catch (e) {
+            // non-fatal — the forwarder falls back to defaults
+        }
+    }
+
+    _updateLaserControlLabel() {
+        if (this._offsetLabelItem) {
+            const fx = this._laserOffsetX >= 0 ? '+' : '';
+            const fy = this._laserOffsetY >= 0 ? '+' : '';
+            this._offsetLabelItem.label.set_text(
+                `Offset  X: ${fx}${this._laserOffsetX.toFixed(1)}  ` +
+                `Y: ${fy}${this._laserOffsetY.toFixed(1)}`);
+        }
+        if (this._hideCursorItem)
+            this._hideCursorItem.label.set_text(this._hideVrCursor ?
+                _('Hide VR cursor: on') : _('Hide VR cursor: off'));
+    }
+
+    _adjustOffset(axis, delta) {
+        if (axis === 'x')
+            this._laserOffsetX += delta;
+        else
+            this._laserOffsetY += delta;
+        this._updateLaserControlLabel();
+        this._writeLaserControl();
+    }
+
+    _resetOffset() {
+        this._laserOffsetX = 0;
+        this._laserOffsetY = 0;
+        this._updateLaserControlLabel();
+        this._writeLaserControl();
+    }
+
+    _toggleHideCursor() {
+        this._hideVrCursor = !this._hideVrCursor;
+        this._updateLaserControlLabel();
+        this._writeLaserControl();
     }
 
     // ---- UI updates ----

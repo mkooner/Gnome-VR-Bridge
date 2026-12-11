@@ -629,6 +629,36 @@ fn parse_screen(status: &str) -> Option<(f64, f64)> {
     }
 }
 
+/// Live dial-in controls written by the extension menu to
+/// `$XDG_RUNTIME_DIR/gnome-vr-bridge/laser-control.json`:
+/// `{ "offset_x": <f64>, "offset_y": <f64>, "hide_vr_cursor": <bool> }`.
+/// Missing/invalid → defaults (no offset, cursor visible). The forwarder
+/// re-reads on a short throttle so dial-in feels live; the file is tiny and
+/// the read stays off the hot path. This is a side channel on purpose: it
+/// keeps the (stable, live) daemon untouched and persists the settings
+/// across sessions.
+fn parse_laser_control(text: &str) -> (f64, f64, bool) {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
+        return (0.0, 0.0, false);
+    };
+    (
+        v.get("offset_x").and_then(|x| x.as_f64()).unwrap_or(0.0),
+        v.get("offset_y").and_then(|x| x.as_f64()).unwrap_or(0.0),
+        v.get("hide_vr_cursor").and_then(|x| x.as_bool()).unwrap_or(false),
+    )
+}
+
+fn read_laser_control() -> (f64, f64, bool) {
+    let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") else {
+        return (0.0, 0.0, false);
+    };
+    let path = std::path::Path::new(&dir).join("gnome-vr-bridge/laser-control.json");
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return (0.0, 0.0, false);
+    };
+    parse_laser_control(&text)
+}
+
 // ---------------------------------------------------------------- live mode
 
 /// `vr-forward forward` — read the live SteamVR controller state and forward
@@ -832,17 +862,6 @@ pub fn run_forward() {
     // for dashboard-owned handles. Pure observation — never affects input.
     let mut overlay_handles: Vec<u64> = Vec::new();
     let mut overlay_probe_at = Instant::now();
-    let mut overlay_iface_warned = false;
-    // The cross-app geometry probe is OPT-IN (VR_OVERLAY_PROBE=1) and OFF by
-    // default: on 2026-12-10 it SIGSEGV-looped the forwarder (~4 s = 2nd probe
-    // cycle, wild jump + zeroed return slot = stack corruption). Root cause:
-    // get_transform_absolute hands the runtime output pointers, one of which is
-    // the crate's plain no-repr TrackingUniverseOrigin enum while the runtime
-    // writes a C int through it. It was also moot — every query answered
-    // transform=ERR WrongTransformType (60/60), so the desktop view does NOT
-    // use an absolute transform and this route cannot yield the plane anyway.
-    // Kept behind the flag for a future, buffer-safe retry.
-    let overlay_probe_on = std::env::var_os("VR_OVERLAY_PROBE").is_some();
     // Raw event pump: the openvr crate's typed events DROP the payload of
     // VREvent_OverlayCreated (539) — the very event that announces each
     // overlay's handle when it is created (the desktop view included). The
@@ -868,6 +887,26 @@ pub fn run_forward() {
         }
     };
 
+    // IVROverlay FnTable — reached via the same VR_GetGenericInterface
+    // pattern as the raw pump above. Used by the laser-intersection probe
+    // (ComputeOverlayIntersection) and the hide-VR-cursor toggle
+    // (SetOverlayFlag). The runtime owns the table for the process lifetime.
+    let overlay_table: Option<&'static openvr_sys::VR_IVROverlay_FnTable> = {
+        let mut name = Vec::from(b"FnTable:".as_ref());
+        name.extend_from_slice(openvr_sys::IVROverlay_Version);
+        let mut err = openvr_sys::EVRInitError_VRInitError_None;
+        let ptr = unsafe {
+            openvr_sys::VR_GetGenericInterface(name.as_ptr() as *const i8, &mut err)
+        } as *const openvr_sys::VR_IVROverlay_FnTable;
+        if err == openvr_sys::EVRInitError_VRInitError_None && !ptr.is_null() {
+            Some(unsafe { &*ptr })
+        } else {
+            flog!("[forward] IVROverlay FnTable unavailable (err={err:?}) — \
+                   intersection probe + hide-VR-cursor toggle inactive");
+            None
+        }
+    };
+
     // Pointer-probe thread: the beat's commanded-vs-applied readback runs
     // off the input loop — the loop never waits on the subprocess/D-Bus
     // (a hung probe delays the readback, never the input).
@@ -886,10 +925,54 @@ pub fn run_forward() {
     let mut stuck_since: Option<Instant> = None;
     let mut warned_stuck = false;
 
+    // Live dial-in controls (extension → laser-control.json): laser offset +
+    // hide-VR-cursor. Re-read on a 200 ms throttle; hide acts on transition.
+    let mut ctl = (0.0f64, 0.0f64, false);
+    let mut last_ctl_read = Instant::now() - Duration::from_secs(1);
+    let mut prev_hide_vr = false;
+
     loop {
         let now = Instant::now();
         let dt = now - last;
         last = now;
+
+        // Live dial-in controls: re-read the extension's file on a throttle.
+        if now.duration_since(last_ctl_read) >= Duration::from_millis(200) {
+            last_ctl_read = now;
+            ctl = read_laser_control();
+        }
+        let (ctl_ox, ctl_oy, ctl_hide) = ctl;
+
+        // Hide-VR-cursor toggle (acts on transition): ask SteamVR to stop
+        // drawing the laser splat over the overlays (HideLaserIntersection).
+        // The desktop view is owned by SteamVR's dashboard, so whether a
+        // non-owner client may set this flag is the open question — we log
+        // the runtime's verdict per call instead of assuming either way.
+        if ctl_hide != prev_hide_vr {
+            prev_hide_vr = ctl_hide;
+            if let Some(table) = overlay_table {
+                let mut ok = 0usize;
+                let mut first_err: Option<u32> = None;
+                for &h in &overlay_handles {
+                    let err = unsafe {
+                        (table.SetOverlayFlag.unwrap())(
+                            h,
+                            openvr_sys::VROverlayFlags_HideLaserIntersection,
+                            ctl_hide,
+                        )
+                    };
+                    if err == 0 {
+                        ok += 1;
+                    } else if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+                flog!("[forward] HIDE-VREURSOR={ctl_hide}: \
+                       SetOverlayFlag(HideLaserIntersection) over {} handles \
+                       → ok={ok} first_err={first_err:?} (12=PermissionDenied)",
+                      overlay_handles.len());
+            }
+        }
 
         // Input this frame: the action API when available (packed into the
         // legacy ControllerState slots), the legacy state otherwise — and
@@ -990,7 +1073,12 @@ pub fn run_forward() {
                 let hm = hmd_pose
                     .filter(|p| p.pose_is_valid())
                     .map(|p| p.device_to_absolute_tracking());
-                laser_hit = laser_ptr.step(hm, cm, sw, sh, &laser_cfg);
+                // Live dial-in offset (extension laser-control.json) applied
+                // to the mapped hit before it becomes an `abs` — slides the
+                // GNOME pointer onto the VR laser splat exactly.
+                laser_hit = laser_ptr
+                    .step(hm, cm, sw, sh, &laser_cfg)
+                    .map(|(x, y)| (x + ctl_ox, y + ctl_oy));
             } else {
                 laser_ptr.invalid_streak += 1;
                 prev_ctl_mat = None;
@@ -1059,52 +1147,69 @@ pub fn run_forward() {
             }
         }
 
-        // Overlay-geometry probe: every 2 s, query each collected handle for
-        // its tracking-space transform + width. If transform=OK comes back
-        // for the dashboard's desktop view, the laser's true screen position
-        // is computable (ray ∩ plane) with no calibration; if ERR, the
-        // cross-app route is closed and the calibrated-intersection fallback
-        // is the path. The journal is the answer either way.
-        if overlay_probe_on
+        // Laser-intersection probe — the "find the arrow's location" route.
+        // Feed the right controller's laser ray to ComputeOverlayIntersection
+        // for every collected overlay handle and log where it lands (UV). The
+        // desktop view's UVs ARE the laser's true aim position: if they track
+        // the aim, the GNOME pointer can be placed there exactly (no cone
+        // guess, no calibration). Safe by construction — the result struct is
+        // POD floats and eOrigin is a c_uint INPUT, never the no-repr enum
+        // the old get_transform_absolute probe wrote through (that was the
+        // 2026-12-10 SIGSEGV). Active whenever the FnTable + a controller
+        // pose are available; the journal is the answer either way.
+        if overlay_table.is_some()
             && !overlay_handles.is_empty()
             && overlay_probe_at.elapsed() >= Duration::from_secs(2)
         {
             overlay_probe_at = Instant::now();
-            match ctx.overlay() {
-                Err(e) => {
-                    if !overlay_iface_warned {
-                        overlay_iface_warned = true;
-                        flog!("[forward] OVERLAY PROBE: overlay interface unavailable \
-                               ({e:?}) — probe inactive (expected under the mock runtime)");
+            // Rebuild the laser ray from the live right-controller pose
+            // (Standing space — the same origin the laser mapping uses).
+            let poses = sys.device_to_absolute_tracking_pose(
+                TrackingUniverseOrigin::Standing, 0.0);
+            let ray = right
+                .and_then(|ri| poses.get(ri.0 as usize))
+                .filter(|p| p.pose_is_valid())
+                .map(|p| {
+                    let cm = p.device_to_absolute_tracking();
+                    let (dx, dy, dz) = laser::aim_forward(cm);
+                    ((cm[0][3], cm[1][3], cm[2][3]), (dx, dy, dz))
+                });
+            if let (Some(table), Some(((ox, oy, oz), (dx, dy, dz)))) =
+                (overlay_table, ray)
+            {
+                let mut params = openvr_sys::VROverlayIntersectionParams_t {
+                    vSource: openvr_sys::HmdVector3_t { v: [ox, oy, oz] },
+                    vDirection: openvr_sys::HmdVector3_t { v: [dx, dy, dz] },
+                    eOrigin:
+                        openvr_sys::ETrackingUniverseOrigin_TrackingUniverseStanding,
+                };
+                let mut hits = 0usize;
+                for &h in &overlay_handles {
+                    let mut results = openvr_sys::VROverlayIntersectionResults_t {
+                        vPoint: openvr_sys::HmdVector3_t { v: [0.0; 3] },
+                        vNormal: openvr_sys::HmdVector3_t { v: [0.0; 3] },
+                        vUVs: openvr_sys::HmdVector2_t { v: [0.0; 2] },
+                        fDistance: 0.0,
+                    };
+                    let hit = unsafe {
+                        (table.ComputeOverlayIntersection.unwrap())(
+                            h, &mut params, &mut results)
+                    };
+                    if hit {
+                        hits += 1;
+                        flog!("[forward] XSECT: handle={h} \
+                               UV=({:.4},{:.4}) dist={:.2}m \
+                               point=({:.2},{:.2},{:.2})",
+                              results.vUVs.v[0], results.vUVs.v[1],
+                              results.fDistance,
+                              results.vPoint.v[0], results.vPoint.v[1],
+                              results.vPoint.v[2]);
                     }
                 }
-                Ok(mut ovl) => {
-                    let dash = ovl.is_dashboard_visible();
-                    for &h in &overlay_handles {
-                        let handle = openvr::overlay::OverlayHandle(h);
-                        let vis = ovl.is_visible(handle);
-                        let mut mat = openvr::pose::Matrix3x4([[0.0; 4]; 3]);
-                        let t = match ovl.get_transform_absolute(handle, &mut mat) {
-                            Ok(origin) => {
-                                let m = mat.0;
-                                format!("OK origin={origin:?} pos=({:.2},{:.2},{:.2}) \
-                                         m0=({:.3},{:.3},{:.3},{:.3}) \
-                                         m1=({:.3},{:.3},{:.3},{:.3}) \
-                                         m2=({:.3},{:.3},{:.3},{:.3})",
-                                        m[0][3], m[1][3], m[2][3],
-                                        m[0][0], m[0][1], m[0][2], m[0][3],
-                                        m[1][0], m[1][1], m[1][2], m[1][3],
-                                        m[2][0], m[2][1], m[2][2], m[2][3])
-                            }
-                            Err(e) => format!("ERR {e:?}"),
-                        };
-                        let w = match ovl.width(handle) {
-                            Ok(w) => format!("{w:.2}m"),
-                            Err(e) => format!("ERR {e:?}"),
-                        };
-                        flog!("[forward] OVERLAY PROBE: handle={h} dash={dash} \
-                               visible={vis} width={w} transform={t}");
-                    }
+                if hits == 0 {
+                    flog!("[forward] XSECT: {} handles probed, no intersection \
+                           (aim the controller at the desktop view)",
+                          overlay_handles.len());
                 }
             }
         }
@@ -1497,6 +1602,30 @@ mod tests {
         assert!(!laser_pose_usable(&mk(true, 101)), "calibrating-out-of-range");
         assert!(!laser_pose_usable(&mk(true, 201)), "out-of-range");
         assert!(!laser_pose_usable(&mk(false, 200)), "invalid pose");
+    }
+
+    /// laser-control.json parsing (the extension writes this file; the
+    /// forwarder re-reads it live for the X/Y dial-in + hide toggle). Valid
+    /// JSON → values; missing fields / wrong types / garbage → safe defaults,
+    /// never a panic (the live loop must not die on a malformed control file).
+    #[test]
+    fn laser_control_parser() {
+        assert_eq!(
+            parse_laser_control(
+                r#"{"offset_x":12.5,"offset_y":-3.0,"hide_vr_cursor":true}"#),
+            (12.5, -3.0, true)
+        );
+        // missing fields → per-field defaults
+        assert_eq!(parse_laser_control(r#"{"offset_x":7.0}"#), (7.0, 0.0, false));
+        assert_eq!(parse_laser_control("{}"), (0.0, 0.0, false));
+        // wrong types → default for that field (as_f64/as_bool reject them)
+        assert_eq!(
+            parse_laser_control(r#"{"offset_x":"nope","hide_vr_cursor":1}"#),
+            (0.0, 0.0, false)
+        );
+        // garbage / empty → all defaults
+        assert_eq!(parse_laser_control(""), (0.0, 0.0, false));
+        assert_eq!(parse_laser_control("not json"), (0.0, 0.0, false));
     }
 
     /// The study noise filter must drop frame-rate noise + reserved events
