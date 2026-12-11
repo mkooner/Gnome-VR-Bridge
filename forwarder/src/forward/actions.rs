@@ -285,6 +285,30 @@ impl ActionReader {
         })
     }
 
+    /// Re-resolve the per-hand input-source restrictors against the runtime's
+    /// CURRENT devices.
+    ///
+    /// The handles from `new()` are resolved once, at forwarder startup. When
+    /// a controller is re-enumerated mid-session (new tracked-device index —
+    /// the 2026-12-11 00:30 session logged right 2→3, left 1→4), the old
+    /// restrictors point at a dead/absent source and EVERY action read —
+    /// trigger, stick, click — returns exactly 0.00 for the rest of the
+    /// session, while pose (re-resolved every second) keeps working: the
+    /// "cursor moves but the trigger never clicks" signature. The role
+    /// re-resolution loop calls this whenever a device index changes, so the
+    /// action reads follow the controllers to their new slots.
+    pub fn refresh_sources(&mut self) -> Result<(), String> {
+        self.src_right = self
+            .input
+            .get_input_source_handle("/user/hand/right")
+            .map_err(|e| format!("re-resolve input source /user/hand/right: {e:?}"))?;
+        self.src_left = self
+            .input
+            .get_input_source_handle("/user/hand/left")
+            .map_err(|e| format!("re-resolve input source /user/hand/left: {e:?}"))?;
+        Ok(())
+    }
+
     /// Read one frame; `None` when the runtime returns no data (e.g. the
     /// manifest/binding did not load) — the caller falls back to the legacy
     /// path for that frame and warns if it persists.

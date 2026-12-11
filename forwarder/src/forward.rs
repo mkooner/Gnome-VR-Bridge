@@ -1182,6 +1182,25 @@ pub fn run_forward() {
                       cls(left), cls(nl), cls(right), cls(nr));
                 left = nl;
                 right = nr;
+                // Device identity changed → the one-shot action-source
+                // restrictors from ActionReader::new now point at a dead
+                // slot; re-resolve them or EVERY action read (trigger/stick/
+                // click) returns exactly 0.00 for the rest of the session
+                // while pose keeps working — the 2026-12-11 00:30 "cursor
+                // moves but can't click" session (controllers re-enumerated
+                // right 2→3 / left 1→4; all action values read 0.00 for the
+                // remaining ~6 min while the laser still tracked).
+                if let Some(ar) = action_reader.as_mut() {
+                    match ar.refresh_sources() {
+                        Ok(()) => flog!(
+                            "[forward] ACTION-SRC REFRESHED after device index \
+                             change (left {left:?}, right {right:?}) — action \
+                             reads now follow the controllers"),
+                        Err(e) => flog!(
+                            "[forward] ACTION-SRC refresh failed: {e} — action \
+                             reads may stay 0.00 until the next index change"),
+                    }
+                }
             }
         }
 
