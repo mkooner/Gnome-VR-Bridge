@@ -466,7 +466,13 @@ fn study_keep(ev: &EventInfo) -> bool {
 fn study_event(t_ms: u64, ev: &EventInfo) {
     let detail = match &ev.event {
         Event::MouseMove(m) | Event::MouseButtonDown(m) | Event::MouseButtonUp(m) => {
-            format!("pos=({:.4},{:.4}) btn={}", m.position.0, m.position.1, m.button)
+            // Explicit marker: if this line EVER appears, SteamVR is reporting
+            // laser hits (overlay texture-space coords) to our app — the
+            // laser position would then be directly usable. Its absence across
+            // a session with the laser on the dashboard desktop view confirms
+            // the owner-scoped routing (see the OVERLAY PROBE lines).
+            format!("MOUSE EVENT pos=({:.4},{:.4}) btn={}",
+                    m.position.0, m.position.1, m.button)
         }
         Event::ScrollDiscrete(s) | Event::ScrollSmooth(s) => {
             format!("delta=({:.3},{:.3}) scale={:.2}", s.delta.0, s.delta.1, s.viewportscale)
@@ -798,6 +804,19 @@ pub fn run_forward() {
     let mut daemon_mov = 0u64;
     let mut daemon_mov_init = false;
 
+    // Overlay-geometry probe (laser-position path trace — see the OVERLAY
+    // PROBE journal lines): collects overlay handles from events and queries
+    // their tracking-space geometry cross-app. Purpose: determine whether the
+    // laser's on-screen position (the cursor SteamVR draws on the dashboard's
+    // desktop view) can be obtained directly — header analysis says the hit
+    // is exposed only as VREvent_Mouse* to the overlay's OWNER and there is
+    // no splat-position getter, so the remaining route is computing the
+    // ray∩view intersection ourselves IF GetOverlayTransformAbsolute answers
+    // for dashboard-owned handles. Pure observation — never affects input.
+    let mut overlay_handles: Vec<u64> = Vec::new();
+    let mut overlay_probe_at = Instant::now();
+    let mut overlay_iface_warned = false;
+
     // Pointer-probe thread: the beat's commanded-vs-applied readback runs
     // off the input loop — the loop never waits on the subprocess/D-Bus
     // (a hung probe delays the readback, never the input).
@@ -945,10 +964,68 @@ pub fn run_forward() {
         // ---- study logging (observational only; rate-limited so an event
         // flood can never contribute to log backpressure) ----
         while let Some(ev) = sys.poll_next_event() {
+            // Collect overlay handles regardless of the study filter/limiter
+            // (the geometry probe needs every one).
+            if let Event::OverlayFocusChanged(ov) = &ev.event {
+                if !overlay_handles.contains(&ov.overlay_handle) {
+                    overlay_handles.push(ov.overlay_handle);
+                    flog!("[forward] OVERLAY SEEN: handle={} — added to geometry probe",
+                          ov.overlay_handle);
+                }
+            }
             // filter first, rate-limit second: the limiter's 20/s budget must
             // never be consumed by noise (see study_keep).
             if study_keep(&ev) && ev_lim.allow() {
                 study_event(study_t0.elapsed().as_millis() as u64, &ev);
+            }
+        }
+
+        // Overlay-geometry probe: every 2 s, query each collected handle for
+        // its tracking-space transform + width. If transform=OK comes back
+        // for the dashboard's desktop view, the laser's true screen position
+        // is computable (ray ∩ plane) with no calibration; if ERR, the
+        // cross-app route is closed and the calibrated-intersection fallback
+        // is the path. The journal is the answer either way.
+        if !overlay_handles.is_empty()
+            && overlay_probe_at.elapsed() >= Duration::from_secs(2)
+        {
+            overlay_probe_at = Instant::now();
+            match ctx.overlay() {
+                Err(e) => {
+                    if !overlay_iface_warned {
+                        overlay_iface_warned = true;
+                        flog!("[forward] OVERLAY PROBE: overlay interface unavailable \
+                               ({e:?}) — probe inactive (expected under the mock runtime)");
+                    }
+                }
+                Ok(mut ovl) => {
+                    let dash = ovl.is_dashboard_visible();
+                    for &h in &overlay_handles {
+                        let handle = openvr::overlay::OverlayHandle(h);
+                        let vis = ovl.is_visible(handle);
+                        let mut mat = openvr::pose::Matrix3x4([[0.0; 4]; 3]);
+                        let t = match ovl.get_transform_absolute(handle, &mut mat) {
+                            Ok(origin) => {
+                                let m = mat.0;
+                                format!("OK origin={origin:?} pos=({:.2},{:.2},{:.2}) \
+                                         m0=({:.3},{:.3},{:.3},{:.3}) \
+                                         m1=({:.3},{:.3},{:.3},{:.3}) \
+                                         m2=({:.3},{:.3},{:.3},{:.3})",
+                                        m[0][3], m[1][3], m[2][3],
+                                        m[0][0], m[0][1], m[0][2], m[0][3],
+                                        m[1][0], m[1][1], m[1][2], m[1][3],
+                                        m[2][0], m[2][1], m[2][2], m[2][3])
+                            }
+                            Err(e) => format!("ERR {e:?}"),
+                        };
+                        let w = match ovl.width(handle) {
+                            Ok(w) => format!("{w:.2}m"),
+                            Err(e) => format!("ERR {e:?}"),
+                        };
+                        flog!("[forward] OVERLAY PROBE: handle={h} dash={dash} \
+                               visible={vis} width={w} transform={t}");
+                    }
+                }
             }
         }
         if now.duration_since(last_pose_log) >= Duration::from_millis(200) {
