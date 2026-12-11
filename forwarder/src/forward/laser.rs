@@ -228,11 +228,14 @@ impl LaserPointer {
 
     /// Feed a raw screen-space hit through the shared EMA + deadband pipeline
     /// and return the value for an `abs` command this frame (None inside the
-    /// deadband). Two sources feed this: the cone mapping (`step`, above) and
-    /// — once calibrated — the XSECT probe's UV→screen affine (the laser's
-    /// TRUE position), so both share one smoothing/deadband/`last_sent` state
-    /// and the click-edge log stays accurate whichever is active. The caller
-    /// owns `step_calls` (a frame with a usable pose); this does not bump it.
+    /// deadband). In the live loop the ONLY source is the XSECT probe's
+    /// UV→screen affine (the laser's TRUE position on the virtual screen):
+    /// the cone mapping (`step`, above) was removed from the pointer path by
+    /// the 2026-12-11 pointing gate — a cone position is not a real "point"
+    /// (it is fabricated from raw direction even when the ray is nowhere
+    /// near the screen), so it must never move the cursor. `step` remains
+    /// for tests and session replay. The caller owns `step_calls` (a frame
+    /// with a usable pose); this does not bump it.
     pub fn feed_raw(&mut self, raw: (f64, f64), cfg: &LaserCfg) -> Option<(f64, f64)> {
         self.invalid_streak = 0;
         self.hits += 1;
@@ -271,6 +274,23 @@ impl LaserPointer {
             self.smoothed = None;
             self.snapped = false;
         }
+    }
+
+    /// The laser is NOT pointing at the virtual screen (the ray missed the
+    /// desktop view). Release the pointer: forget the EMA smoothing state so
+    /// the next hit SNAPS to the new position instead of gliding from a stale
+    /// one. No `abs` is sent here — the caller emits nothing this frame, so the
+    /// physical mouse keeps the pointer uncontested. (2026-12-11 pointing gate.)
+    ///
+    /// `last_hit` is cleared too: `force_emit` falls back to it, and a
+    /// released pointer must NOT be resurrectable by the re-assert paths
+    /// (offset-change, drift servo) — that would let a stale position fight
+    /// the physical mouse. `last_sent` stays: it is where the pointer LAST
+    /// was (deadband reference + click-staleness log), not a source.
+    pub fn release(&mut self) {
+        self.snapped = false;
+        self.smoothed = None;
+        self.last_hit = None;
     }
 
     /// Force-emit the current smoothed position, bypassing the deadband.
@@ -673,5 +693,31 @@ mod tests {
                 "force_emit returns the current position ({forced:?} vs {first:?})");
         // …and refreshes last_sent so the next deadband is consistent
         assert_eq!(lp.last_sent, Some(forced));
+    }
+
+    /// Pointing gate (2026-12-11): after release() — the ray left the virtual
+    /// screen — the pointer is DEAD: force_emit returns None (the offset /
+    /// drift re-assert paths cannot resurrect a stale position and fight the
+    /// physical mouse), and the next hit SNAPS to the new raw value instead
+    /// of gliding from the released EMA state.
+    #[test]
+    fn release_kills_force_emit_and_snaps_next_hit() {
+        let mut lp = LaserPointer::new();
+        let cfg = LaserCfg { smooth_alpha: 0.5, deadband_px: 50.0, ..Default::default() };
+        // A pointing session: the first hit emits (snap), state is live.
+        assert_eq!(lp.feed_raw((1000.0, 500.0), &cfg), Some((1000.0, 500.0)));
+        assert!(lp.smoothed.is_some() && lp.last_hit.is_some());
+        // Ray leaves the virtual screen → release.
+        lp.release();
+        assert!(lp.smoothed.is_none() && lp.last_hit.is_none());
+        // The re-assert paths must find a dead pointer…
+        assert!(lp.force_emit().is_none(),
+                "a released pointer must not be force-emitted");
+        // …and re-acquisition SNAPS to the NEW raw hit (no glide from the
+        // pre-release EMA state): with alpha 0.5 a glide would land halfway
+        // between (1000,500) and (2000,900); a snap lands exactly on it.
+        let again = lp.feed_raw((2000.0, 900.0), &cfg);
+        assert_eq!(again, Some((2000.0, 900.0)),
+                "re-acquire must snap to the new hit, not glide");
     }
 }

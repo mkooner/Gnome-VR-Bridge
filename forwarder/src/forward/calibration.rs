@@ -315,6 +315,9 @@ impl AnchorAccum {
     }
 
     /// Has the dominant handle's UV been stable for `dur`?
+    /// (Vestigial since the fixed-window calibration rewrite — kept for the
+    /// accumulator test; the live runner no longer gates on stillness.)
+    #[allow(dead_code)]
     pub fn is_stable(&self, dur: std::time::Duration, now: std::time::Instant) -> bool {
         self.stable_since
             .map(|t| now.duration_since(t) >= dur)
@@ -362,13 +365,16 @@ pub fn pick_candidate(
 /// Tuning for the interactive calibration runner.
 #[derive(Clone, Copy)]
 pub struct CalibCfg {
-    /// Minimum samples per anchor before stability can advance it.
-    pub min_window: std::time::Duration,
-    /// Dominant-handle UV stable for this long → anchor acquired.
-    pub stable_for: std::time::Duration,
-    /// Force-advance even if never stable (user didn't hold still).
-    pub max_window: std::time::Duration,
-    /// Per-frame UV jitter (≈ px) that counts as "still".
+    /// Fixed sampling window per anchor. The user aims the laser on the parked
+    /// arrow and HOLDS (jitter is fine — the mean absorbs it) for this long;
+    /// then the anchor is captured and the next one parked. A FIXED window (not
+    /// a "hold still" stability gate) because a human hand cannot be perfectly
+    /// still: the old stability gate acquired an anchor the instant the UV
+    /// happened to be momentarily stable, racing through both anchors in ~1 s
+    /// before the user could re-aim at the moved arrow (2026-12-11 12:22 —
+    /// both anchors sampled the SAME UV, a degenerate no-signal fit).
+    pub sample_window: std::time::Duration,
+    /// Per-frame UV jitter (≈ px) that counts as "still" (diagnostics only).
     pub stable_uv_eps: f64,
     /// A handle must hit at least this many frames to be a candidate.
     pub min_hits: u32,
@@ -379,13 +385,9 @@ pub struct CalibCfg {
 impl Default for CalibCfg {
     fn default() -> Self {
         CalibCfg {
-            min_window: std::time::Duration::from_millis(1500),
-            stable_for: std::time::Duration::from_millis(800),
-            // Forgiving force-advance: the user may still be settling into the
-            // headset when calibration starts. Stability (stable_for) acquires
-            // the anchor early (~2.3 s) when they hold still; this is only the
-            // no-stability ceiling so a missed aim fails instead of hanging.
-            max_window: std::time::Duration::from_secs(10),
+            // Long enough to see the arrow move, re-aim, and settle (~4 s);
+            // short enough that two anchors + parks stay under ~12 s total.
+            sample_window: std::time::Duration::from_secs(4),
             stable_uv_eps: 0.004,
             min_hits: 5,
             min_sep_uv: 0.01,
@@ -459,12 +461,12 @@ impl CalibRunner {
             let a = self.anchors[ph];
             return CalibStep::Park(ph, a.0, a.1);
         }
-        // Sample.
+        // Sample CONTINUOUSLY through the fixed window. The anchor's UV is the
+        // mean of every sample, so hand jitter averages itself out — the user
+        // never has to hold perfectly still, just keep the laser on the arrow.
         self.acc[ph].add_cfg(hits, now, self.cfg.stable_uv_eps);
         let elapsed = now.duration_since(self.phase_started);
-        let acquired = elapsed >= self.cfg.min_window
-            && (self.acc[ph].is_stable(self.cfg.stable_for, now)
-                || elapsed >= self.cfg.max_window);
+        let acquired = elapsed >= self.cfg.sample_window;
         if acquired {
             if ph == 0 {
                 self.phase = 1;
@@ -781,7 +783,7 @@ mod tests {
     #[test]
     fn runner_completes_with_none_on_degenerate_fit() {
         let anchors = [(0.30 * W, 0.30 * H), (0.70 * W, 0.70 * H)];
-        let cfg = CalibCfg { max_window: std::time::Duration::from_millis(500), ..Default::default() };
+        let cfg = CalibCfg { sample_window: std::time::Duration::from_millis(500), ..Default::default() };
         let mut runner = CalibRunner::new(anchors, (W, H), cfg);
         let mut t = std::time::Instant::now();
         let dt = std::time::Duration::from_millis(10);
@@ -808,7 +810,7 @@ mod tests {
     #[test]
     fn diagnostics_expose_anchor_hits_and_uvs() {
         let anchors = [(0.30 * W, 0.30 * H), (0.70 * W, 0.70 * H)];
-        let cfg = CalibCfg { max_window: std::time::Duration::from_millis(500), ..Default::default() };
+        let cfg = CalibCfg { sample_window: std::time::Duration::from_millis(500), ..Default::default() };
         let mut runner = CalibRunner::new(anchors, (W, H), cfg);
         let mut t = std::time::Instant::now();
         let dt = std::time::Duration::from_millis(10);

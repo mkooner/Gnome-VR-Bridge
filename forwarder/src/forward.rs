@@ -922,11 +922,12 @@ pub fn run_forward() {
     let mut laser_active = laser_wanted && screen.is_some();
     if laser_active {
         let (sw, sh) = screen.unwrap();
-        flog!("[forward] LASER mode: right-controller direction → absolute pointer \
-                  (cone ±{:.0}°, screen {}x{} logical px, EMA {:.2}, deadband {:.1}px) — \
-                  the GNOME cursor follows the laser; clicks land where it points",
-                 cfg.laser.cone_half_deg, sw as u32, sh as u32,
-                 cfg.laser.smooth_alpha, cfg.laser.deadband_px);
+        flog!("[forward] LASER mode: XSECT pointing gate — the pointer is driven \
+              ONLY while the controller ray hits the desktop view (the virtual \
+              screen); a miss sends NOTHING and the physical mouse keeps the \
+              pointer uncontested (screen {}x{} logical px, EMA {:.2}, \
+              deadband {:.1}px)",
+              sw as u32, sh as u32, cfg.laser.smooth_alpha, cfg.laser.deadband_px);
     } else if cfg.laser_enabled {
         flog!("[forward] WARNING: laser mode requested but the daemon reports no \
                    screen geometry — stick-pointer fallback until a status retry \
@@ -1079,6 +1080,21 @@ pub fn run_forward() {
             }
         }
     });
+    // Drift-servo probe: a SEPARATE request/response channel from the 5 s
+    // beat's, so the servo's frequent cursor readbacks never compete with the
+    // beat's logged `got:` (each channel is strictly request→response). The
+    // servo compares the cursor against the laser's screen position and
+    // re-asserts the laser position when they drift apart.
+    let (drift_req_tx, drift_req_rx) = std::sync::mpsc::channel::<()>();
+    let (drift_res_tx, drift_res_rx) = std::sync::mpsc::channel::<Option<(f64, f64)>>();
+    std::thread::spawn(move || {
+        while drift_req_rx.recv().is_ok() {
+            let r = probe_pointer();
+            if drift_res_tx.send(r).is_err() {
+                break;
+            }
+        }
+    });
     // frozen-action-value detection
     let mut last_sample: Option<actions::ActionSample> = None;
     let mut stuck_since: Option<Instant> = None;
@@ -1102,6 +1118,27 @@ pub fn run_forward() {
     let mut last_trig_log = Instant::now() - Duration::from_secs(1);
     let mut max_trig_seen = 0.0f32;
 
+    // ---- drift servo state (cursor-vs-laser lock) ----
+    // The laser drives the cursor to `target` (model(UV)+offset, clamped). The
+    // servo periodically reads the cursor back; when the hand is settled and
+    // the cursor has drifted more than DRIFT_PX from where the laser points,
+    // it re-asserts the laser position (the same offset+clamp path the manual
+    // dial-in uses, so the reachable area is never restricted). Hand motion is
+    // never mistaken for drift: probes are only requested after the target has
+    // been stable for DRIFT_SETTLE, and a moving target resets the settle timer.
+    const DRIFT_PX: f64 = 90.0; // cursor this far from the laser => correct it
+    const DRIFT_SETTLE: Duration = Duration::from_millis(350); // hand-still gate
+    const DRIFT_INTERVAL: Duration = Duration::from_millis(700); // probe throttle
+    let mut drift_target: Option<(f64, f64)> = None; // last final laser position
+    let mut drift_prev_target: Option<(f64, f64)> = None;
+    let mut drift_still_since: Option<Instant> = None;
+    let mut drift_last_req = Instant::now()
+        .checked_sub(Duration::from_secs(2))
+        .unwrap_or_else(Instant::now);
+    let mut drift_probe_pending = false;
+    let mut drift_req_target: Option<(f64, f64)> = None;
+    let mut drift_corrections = 0u64;
+
     // Probe-driven laser→pointer calibration ("two cursors, one spot"). A
     // stored calibration (laser-calibration.json) makes the XSECT probe's UV
     // drive the pointer exactly (affine UV→screen); the cone mapping stays the
@@ -1111,13 +1148,16 @@ pub fn run_forward() {
     // Sanity-gate the PERSISTED calibration before trusting it. A degenerate
     // fit (the 2026-12-11 01:24 inversion, sx=-12515 = 4× screen width) was
     // mirrored into ~/.config and re-loaded every session, driving the pointer
-    // backwards. Reject it here → the reliable cone mapping drives instead.
-    // The per-frame valid_for check below is the belt-and-braces second gate.
+    // backwards. Reject it here → the laser stays IDLE (the cone fallback was
+    // removed with the pointing gate: a rejected fit must not drive anything)
+    // until the user re-calibrates. The per-frame valid_for check below is the
+    // belt-and-braces second gate.
     if let Some((sw, sh)) = screen {
         if let Some(c) = calib.as_ref() {
             if !c.valid_for(sw, sh) {
                 flog!("[forward] CALIB-REJECTED: persisted fit is degenerate \
-                       (sx={:.1} sy={:.1}) — cone mapping will drive; re-calibrate",
+                       (sx={:.1} sy={:.1}) — laser idle until re-calibrated \
+                       (no fallback drives the pointer)",
                       c.sx, c.sy);
                 calib = None;
             }
@@ -1385,8 +1425,9 @@ pub fn run_forward() {
                             let stored = calibration::StoredCalibration::from_fit(
                                 &affine, handle, sw, sh);
                             flog!("[forward] CALIB-DONE: desktop handle={handle} \
-                                  sx={:.1} sy={:.1} tx={:.1} ty={:.1} — XSECT now drives \
-                                  the pointer (cone mapping = fallback)",
+                                  sx={:.1} sy={:.1} tx={:.1} ty={:.1} — XSECT now \
+                                  drives the pointer (pointing gate: only \
+                                  desktop-view hits)",
                                   affine.sx, affine.sy, affine.tx, affine.ty);
                             flog!("[forward] CALIB-DIAG: {diag} | trusted-pose \
                                   {}/{} frames ({}%)",
@@ -1471,19 +1512,21 @@ pub fn run_forward() {
                     frozen_since = None;
                 }
                 prev_ctl_mat = Some(*cm);
-                let hm = hmd_pose
-                    .filter(|p| p.pose_is_valid())
-                    .map(|p| p.device_to_absolute_tracking());
-                // Pointer source, in priority order:
-                //   1. CALIBRATED XSECT — the probe's UV through the fitted
-                //      affine is the laser's TRUE screen position; feeding it
-                //      through the shared EMA+deadband pipeline puts the GNOME
-                //      arrow exactly on the VR laser ("two cursors, one spot").
-                //   2. cone mapping (forward::laser) — the fallback for frames
-                //      where the probe misses (ray off the desktop overlay) or
-                //      before the first calibration.
-                // The live dial-in offset (extension laser-control.json) is
-                // applied last in both cases (fine-tune on top).
+                // POINTING GATE (2026-12-11, user-defined): the laser counts as
+                // "pointing" ONLY while its ray intersects the desktop view — the
+                // virtual screen. A hit IS the pointer's destination (the ray's
+                // true spot on the screen, through the fitted affine); a miss
+                // means the user is NOT pointing (looking away, controller down,
+                // no session) → the forwarder sends NOTHING and the physical
+                // mouse keeps the pointer uncontested.
+                //
+                // The cone mapping (forward::laser) is NEVER used to drive the
+                // pointer anymore. It fabricates a screen position from raw
+                // controller direction even when the laser is nowhere near the
+                // screen — that is exactly what dragged the mouse with no VR
+                // runtime running (2026-12-11: SteamVR off, forwarder still
+                // sending abs off `trk=out-of-range` poses). A cone position is
+                // not a real "point", so it must never move the cursor.
                 let xsect_raw = match (overlay_table, desktop_handle, calib.as_ref()) {
                     (Some(table), Some(dh), Some(c))
                         if c.valid_for(sw, sh) && ctl_trusted =>
@@ -1502,24 +1545,118 @@ pub fn run_forward() {
                             .feed_raw(raw, &laser_cfg)
                             .map(|(x, y)| offset_clamp(x, y, ctl_ox, ctl_oy, sw, sh))
                     }
-                    None => laser_ptr
-                        .step(hm, cm, sw, sh, &laser_cfg)
-                        .map(|(x, y)| offset_clamp(x, y, ctl_ox, ctl_oy, sw, sh)),
+                    // Ray is NOT on the virtual screen → not pointing at all →
+                    // release: no abs this frame, and forget the smoothing so a
+                    // re-acquire SNAPS to the new hit instead of gliding from a
+                    // stale position.
+                    None => {
+                        laser_ptr.release();
+                        None
+                    }
                 };
+                // POINTING state (user rule, 2026-12-11): the ray is on the
+                // virtual screen → pointing; anywhere else → not pointing at
+                // all. EVERY re-assert path below (offset-change re-emit,
+                // drift servo) is gated on this — a released laser must never
+                // move the pointer, or the physical mouse is contested.
+                let pointing = xsect_raw.is_some();
                 // Offset dial-in changed → force an immediate re-emit so the
                 // arrow responds in real time. Without this the deadband would
                 // suppress the `abs` while the hand is still and the offset
                 // change would be invisible until the controller moved (the
                 // deadband references the pre-offset position, so a still hand
                 // never re-sends). force_emit refreshes last_sent, so the next
-                // frame's deadband is consistent.
+                // frame's deadband is consistent. Only while pointing: a
+                // released laser has nothing to re-emit (and force_emit on a
+                // released pointer returns None by construction).
                 if (ctl_ox, ctl_oy) != prev_offset {
                     prev_offset = (ctl_ox, ctl_oy);
-                    if let Some(s) = laser_ptr.force_emit() {
-                        let (cx, cy) = offset_clamp(s.0, s.1, ctl_ox, ctl_oy, sw, sh);
-                        laser_hit = Some((cx, cy));
-                        flog!("[forward] OFFSET-CHANGE → ({ctl_ox:.1},{ctl_oy:.1}): \
-                               forced abs ({cx:.0},{cy:.0}) — arrow stepped in real time");
+                    if pointing {
+                        if let Some(s) = laser_ptr.force_emit() {
+                            let (cx, cy) = offset_clamp(s.0, s.1, ctl_ox, ctl_oy, sw, sh);
+                            laser_hit = Some((cx, cy));
+                            flog!("[forward] OFFSET-CHANGE → ({ctl_ox:.1},{ctl_oy:.1}): \
+                                   forced abs ({cx:.0},{cy:.0}) — arrow stepped in real time");
+                        }
+                    }
+                }
+                // ---- drift servo: keep the cursor locked to the laser ----
+                // Runs ONLY while POINTING at the virtual screen. When the ray
+                // leaves the screen the laser is released, so the servo must
+                // stand down too — otherwise it would keep re-asserting a stale
+                // target the user is no longer pointing at.
+                if pointing {
+                    // Track the final laser position (post offset+clamp). On
+                    // deadband frames laser_hit is None but the cursor should
+                    // still be there, so the last target persists.
+                    if let Some(t) = laser_hit {
+                        drift_target = Some(t);
+                    }
+                    if let Some(target) = drift_target {
+                        // Hand-motion gate: a moving target means the hand is
+                        // moving — never treat that as drift.
+                        let moved = match drift_prev_target {
+                            Some((lx, ly)) => (target.0 - lx).hypot(target.1 - ly) > 2.0,
+                            None => true,
+                        };
+                        if moved {
+                            drift_still_since = Some(now);
+                        }
+                        drift_prev_target = Some(target);
+                        let settled = drift_still_since
+                            .map(|s| now.duration_since(s) >= DRIFT_SETTLE)
+                            .unwrap_or(false);
+                        if settled
+                            && !drift_probe_pending
+                            && now.duration_since(drift_last_req) >= DRIFT_INTERVAL
+                        {
+                            let _ = drift_req_tx.send(());
+                            drift_probe_pending = true;
+                            drift_req_target = Some(target);
+                            drift_last_req = now;
+                        }
+                    }
+                } else {
+                    // Released (ray off the virtual screen): drop the lock state
+                    // so the next pointing session starts fresh.
+                    drift_target = None;
+                    drift_prev_target = None;
+                    drift_still_since = None;
+                }
+                // Drain a drift probe result: if the cursor has drifted from
+                // where the laser points, re-assert the laser position through
+                // the SAME offset+clamp path as the manual dial-in, so the
+                // monitor edge stays the only boundary (area never restricted).
+                if drift_probe_pending {
+                    if let Ok(res) = drift_res_rx.try_recv() {
+                        drift_probe_pending = false;
+                        let _ = drift_req_target.take();
+                        // Only correct while the hand is STILL settled now: if
+                        // it started moving after the probe was requested, the
+                        // readback is stale (the cursor is chasing a moving
+                        // target, not drifting) — skip, never fight the hand.
+                        let settled_now = drift_still_since
+                            .map(|s| now.duration_since(s) >= DRIFT_SETTLE)
+                            .unwrap_or(false);
+                        // …and only while still POINTING (a probe requested just
+                        // before the ray left the screen must not re-assert it).
+                        if pointing {
+                            if let (Some(p), Some(target)) = (res, drift_target) {
+                                let dist = (p.0 - target.0).hypot(p.1 - target.1);
+                                if settled_now && dist > DRIFT_PX {
+                                    if let Some(s) = laser_ptr.force_emit() {
+                                        let (cx, cy) =
+                                            offset_clamp(s.0, s.1, ctl_ox, ctl_oy, sw, sh);
+                                        laser_hit = Some((cx, cy));
+                                        drift_corrections += 1;
+                                        flog!("[forward] DRIFT-CORRECTED #{}: cursor \
+                                              ({:.0},{:.0}) was {:.0}px from the laser \
+                                              ({:.0},{:.0}) — re-asserted (offset+clamp)",
+                                              drift_corrections, p.0, p.1, dist, cx, cy);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             } else {
@@ -1842,8 +1979,8 @@ pub fn run_forward() {
                         screen = Some(s);
                         laser_active = true;
                         flog!("[forward] screen geometry acquired {}x{} — LASER mode \
-                                  active (cone ±{:.0}°)", s.0 as u32, s.1 as u32,
-                                 laser_cfg.cone_half_deg);
+                                  active (pointing gate: desktop-view hits only)",
+                                  s.0 as u32, s.1 as u32);
                     }
                 }
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&r) {
