@@ -693,6 +693,14 @@ pub fn run_forward() {
     let mut trk_r: &'static str = "n/a";
     let mut trk_h: &'static str = "n/a";
     let mut ev_lim = EvLimiter::new();
+    // pointer-movement pipeline counters (audit: docs/
+    // STEAMVR_GNOME_POINTER_FORWARDING_AUDIT.md) — serialized/transmitted
+    // motion commands; daemon-side received+injected motions come from the
+    // status poll each beat
+    let mut cnt_ser = 0u64;
+    let mut cnt_sent = 0u64;
+    let mut daemon_mov = 0u64;
+    let mut daemon_mov_init = false;
     // frozen-action-value detection
     let mut last_sample: Option<actions::ActionSample> = None;
     let mut stuck_since: Option<Instant> = None;
@@ -917,6 +925,12 @@ pub fn run_forward() {
             // down/up or button down/up can STICK state in Mutter
             let critical = c.starts_with("click") || c.starts_with("key")
                 || c.starts_with("button");
+            // pipeline counters (audit doc): pointer movement commands
+            // serialized this frame / transmitted with an OK reply
+            let is_motion = c.starts_with("abs") || c.starts_with("rel");
+            if is_motion {
+                cnt_ser += 1;
+            }
             if not_ready {
                 if critical {
                     if pending.len() >= pending_cap {
@@ -933,6 +947,9 @@ pub fn run_forward() {
             match bridge.send(&c) {
                 Ok(r) => {
                     ncmd += 1;
+                    if is_motion && r.starts_with("OK") {
+                        cnt_sent += 1;
+                    }
                     if verbose {
                         flog!("[forward] -> {c} = {r}");
                     }
@@ -959,16 +976,32 @@ pub fn run_forward() {
         }
 
         if last_beat.elapsed() >= Duration::from_secs(5) {
-            // laser mode needs screen geometry; retry the status when the
-            // daemon did not have it at forwarder startup
-            if screen.is_none() && laser_wanted {
-                if let Ok(r) = bridge.send("status") {
+            // status poll every beat: screen-geometry retry (laser mode)
+            // AND the daemon-side pipeline counters — motions received +
+            // injected, and the last applied abs position
+            let mut dmov = 0u64;
+            let mut dabs = "-".to_string();
+            if let Ok(r) = bridge.send("status") {
+                if screen.is_none() && laser_wanted {
                     if let Some(s) = parse_screen(&r) {
                         screen = Some(s);
                         laser_active = true;
                         flog!("[forward] screen geometry acquired {}x{} — LASER mode \
                                   active (cone ±{:.0}°)", s.0 as u32, s.1 as u32,
                                  laser_cfg.cone_half_deg);
+                    }
+                }
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&r) {
+                    let m = v["stats"]["motions"].as_u64().unwrap_or(0);
+                    if daemon_mov_init {
+                        dmov = m.saturating_sub(daemon_mov);
+                    }
+                    daemon_mov = m;
+                    daemon_mov_init = true;
+                    if let Some(la) = v.get("last_abs").filter(|v| !v.is_null()) {
+                        let x = la["x"].as_f64().unwrap_or(0.0);
+                        let y = la["y"].as_f64().unwrap_or(0.0);
+                        dabs = format!("({x:.0},{y:.0})");
                     }
                 }
             }
@@ -986,18 +1019,24 @@ pub fn run_forward() {
                 Some(s) => flog!(
                     "[forward] {:>4}s cmds={ncmd} src=actions \
                      trig=({:.2},{:.2}) ptr=({:.2},{:.2}) scr=({:.2},{:.2}) \
-                     click={}/{} pending={} suppressed={} evd={} laser={} trk=R:{} H:{}",
+                     click={}/{} pending={} suppressed={} evd={} laser={} \
+                     trk=R:{} H:{} mov=hit:{}/step:{}/ser:{}/sent:{} dmov:{} dabs:{}",
                     last_beat.elapsed().as_secs(), s.trigger_r, s.trigger_l,
                     s.pointer.x, s.pointer.y, s.scroll.x, s.scroll.y,
                     s.click_r, s.click_l, pending.len(), suppressed, ev_lim.dropped,
-                    laser_desc, trk_r, trk_h),
+                    laser_desc, trk_r, trk_h,
+                    laser_ptr.hits, laser_ptr.step_calls, cnt_ser, cnt_sent,
+                    dmov, dabs),
                 None => {
                     let lp = ls.map(|s| s.packet_num).unwrap_or(0);
                     let rp = rs.map(|s| s.packet_num).unwrap_or(0);
                     flog!("[forward] {:>4}s cmds={ncmd} packets L={lp} R={rp} \
-                              pending={} suppressed={} evd={} laser={} trk=R:{} H:{}",
+                              pending={} suppressed={} evd={} laser={} trk=R:{} H:{} \
+                              mov=hit:{}/step:{}/ser:{}/sent:{} dmov:{} dabs:{}",
                              last_beat.elapsed().as_secs(), pending.len(), suppressed,
-                             ev_lim.dropped, laser_desc, trk_r, trk_h);
+                             ev_lim.dropped, laser_desc, trk_r, trk_h,
+                             laser_ptr.hits, laser_ptr.step_calls, cnt_ser, cnt_sent,
+                             dmov, dabs);
                 }
             }
             last_beat = Instant::now();
@@ -1426,10 +1465,22 @@ pub fn run_laser_test() {
     };
     println!("HIT x={:.1} y={:.1} screen={sw}x{sh}", hit.0, hit.1);
 
+    let mov_before = status_motions(&mut bridge);
     let resp = bridge.send(&format!("abs {:.1} {:.1}", hit.0, hit.1)).unwrap_or_default();
     println!("ABS -> {resp}");
     if !resp.starts_with("OK") {
         eprintln!("laser-test: FAIL — daemon rejected the abs command");
+        std::process::exit(1);
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    let mov_after = status_motions(&mut bridge);
+    // Pipeline counters (audit doc): this process generated 1 hit, invoked
+    // 1 movement callback, serialized 1 abs, transmitted it with an OK
+    // reply; the daemon-side counter proves receipt + EIS injection.
+    println!("CNT hits={} step_calls={} ser=1 sent=1 daemon_motions {} -> {}",
+             lp.hits, lp.step_calls, mov_before, mov_after);
+    if mov_after <= mov_before {
+        eprintln!("laser-test: FAIL — daemon did not count the motion (not received/injected)");
         std::process::exit(1);
     }
 
@@ -1455,5 +1506,15 @@ fn status_clicks(bridge: &mut BridgeClient) -> u64 {
     serde_json::from_str::<serde_json::Value>(&s)
         .ok()
         .and_then(|v| v["stats"]["clicks"].as_u64())
+        .unwrap_or(0)
+}
+
+/// stats.motions from the daemon status (pointer motions received +
+/// injected — the daemon-side half of the pipeline counters).
+fn status_motions(bridge: &mut BridgeClient) -> u64 {
+    let s = bridge.send("status").unwrap_or_default();
+    serde_json::from_str::<serde_json::Value>(&s)
+        .ok()
+        .and_then(|v| v["stats"]["motions"].as_u64())
         .unwrap_or(0)
 }

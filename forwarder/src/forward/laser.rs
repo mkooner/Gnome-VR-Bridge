@@ -137,6 +137,11 @@ pub struct LaserPointer {
     /// Consecutive frames where the ray was unusable (tracking lost /
     /// pointing away).
     pub invalid_streak: u32,
+    /// Pipeline counters (audit: docs/STEAMVR_GNOME_POINTER_FORWARDING_AUDIT.md):
+    /// `step_calls` = movement callbacks invoked (frames with a usable
+    /// controller pose); `hits` = pointer position updates generated.
+    pub step_calls: u64,
+    pub hits: u64,
 }
 
 impl LaserPointer {
@@ -148,6 +153,8 @@ impl LaserPointer {
             last_yaw: None,
             last_hit: None,
             invalid_streak: 0,
+            step_calls: 0,
+            hits: 0,
         }
     }
 
@@ -158,6 +165,7 @@ impl LaserPointer {
     /// when one should be sent this frame.
     pub fn step(&mut self, hmd: Option<&Mat34>, ctl: &Mat34, phys_w: f64,
                 phys_h: f64, cfg: &LaserCfg) -> Option<(f64, f64)> {
+        self.step_calls += 1;
         // Latch the head yaw whenever the head pose is available; frames
         // without it (tracking flicker / headset idle) reuse the reference.
         if let Some(h) = hmd {
@@ -173,6 +181,7 @@ impl LaserPointer {
             }
         };
         self.invalid_streak = 0;
+        self.hits += 1;
         self.last_hit = Some(raw);
 
         // EMA smoothing (first hit snaps — no stale initial value).
