@@ -146,17 +146,20 @@ No `PropertiesChanged` signals in v1 — poll `State`/`AwaitingApproval`
 
 ## Coordinate spaces
 
-Mutter's absolute-pointer device maps its coordinates through per-monitor
-viewport regions. Depending on Mutter version/scale, `abs` coordinates may be
-interpreted in logical or physical pixels. The test harness probes candidate
-positions until the target window reports `ENTER`; production VR clients
-should either:
+**RESOLVED (2026-12-10, two-point experiment): `abs` coordinates are
+logical (stage) pixels, 1:1 with `global.get_pointer()`.** Evidence:
+`abs 960 540` → pointer reported at (960.0, 540.0); `abs 2752.8 650.6` →
+(2752.0, 650.0) — on a 3840×2160 @ 1.25 display (logical 3072×1728). The
+earlier hypothesis that they might be physical pixels was wrong; the
+app-matrix tests passed because they sent logical coordinates.
 
-1. prefer `rel` (relative) motions, which are space-independent, or
-2. calibrate once at startup (move to a known corner, probe a click).
+Practical rules for clients:
 
-This is tracked as a bridge improvement item (normalize via
-`org.gnome.Mutter.DisplayConfig`).
+1. `abs` in logical pixels (Mutter clamps to the stage bounds).
+2. `rel` motions are space-independent.
+3. The daemon's status JSON reports the physical mode + scale
+   (`screen.phys_w/phys_h/scale`, from Mutter `DisplayConfig`); convert
+   logical → physical by multiplying, and back by dividing.
 
 ## Limitations (v1)
 

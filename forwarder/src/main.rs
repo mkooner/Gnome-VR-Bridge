@@ -71,8 +71,9 @@ fn main() {
         }
         "forward" => forward::run_forward(),
         "sim" => forward::run_sim(),
+        "laser-test" => forward::run_laser_test(),
         other => {
-            eprintln!("vr-forward: unknown mode '{other}' (probe|forward|sim)");
+            eprintln!("vr-forward: unknown mode '{other}' (probe|forward|sim|laser-test)");
             std::process::exit(2);
         }
     }

@@ -30,6 +30,15 @@
 
 mod actions;
 mod laser;
+mod log;
+
+/// Logging macro: routes through the non-blocking logger (forward::log) so
+/// the live loop can never stall on journal/stdout backpressure (the
+/// 2026-12-10 66-second forwarder freeze). Falls back to direct writes
+/// before log::init() (startup ordering) and in tests.
+macro_rules! flog {
+    ($($arg:tt)*) => { $crate::forward::log::line(&format!($($arg)*)) };
+}
 
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -378,13 +387,43 @@ fn bridge_socket() -> String {
     match std::env::var("XDG_RUNTIME_DIR") {
         Ok(rt) => format!("{rt}/gnome-vr-bridge/input.sock"),
         Err(_) => {
-            eprintln!("vr-forward: XDG_RUNTIME_DIR not set; pass --socket PATH");
+            flog!("vr-forward: XDG_RUNTIME_DIR not set; pass --socket PATH");
             std::process::exit(2);
         }
     }
 }
 
 // ------------------------------------------------------- study logging
+
+/// Rate limiter for study-event logging: at most 20 lines/second, the rest
+/// counted. The 2026-12-10 sessions emitted a reserved-event flood
+/// (VREvent_Reserved_0114: 227k lines in one session) which contributed to
+/// the log backpressure that froze the forwarder; the logger is now
+/// non-blocking (forward::log) and this keeps floods from ever reaching it.
+struct EvLimiter {
+    window: Instant,
+    count: u32,
+    dropped: u64,
+}
+
+impl EvLimiter {
+    fn new() -> Self {
+        EvLimiter { window: Instant::now(), count: 0, dropped: 0 }
+    }
+    fn allow(&mut self) -> bool {
+        if self.window.elapsed() >= Duration::from_secs(1) {
+            self.window = Instant::now();
+            self.count = 0;
+        }
+        if self.count < 20 {
+            self.count += 1;
+            true
+        } else {
+            self.dropped += 1;
+            false
+        }
+    }
+}
 
 /// Study logging (laser-pointing-mode research): the forwarder already reads
 /// controller state every frame; on top of that, dump (a) every OpenVR event
@@ -423,7 +462,7 @@ fn study_event(t_ms: u64, ev: &EventInfo) {
         }
         other => format!("{other:?}"),
     };
-    println!("[study] t={t_ms} ev dev={} {detail}", ev.tracked_device_index.0);
+    flog!("[study] t={t_ms} ev dev={} {detail}", ev.tracked_device_index.0);
 }
 
 fn study_poses(sys: &System, left: Option<TrackedDeviceIndex>,
@@ -441,7 +480,7 @@ fn study_poses(sys: &System, left: Option<TrackedDeviceIndex>,
     let l = left.map(|i| fmt(&poses[i.0 as usize])).unwrap_or_else(|| "n/a".into());
     let r = right.map(|i| fmt(&poses[i.0 as usize])).unwrap_or_else(|| "n/a".into());
     let hit = laser_hit.map(|(x, y)| format!("({x:.0},{y:.0})")).unwrap_or("-".into());
-    println!("[study] t={t_ms} pose hmd={} L={} R={} hit={}", fmt(&poses[0]), l, r, hit);
+    flog!("[study] t={t_ms} pose hmd={} L={} R={} hit={}", fmt(&poses[0]), l, r, hit);
 }
 
 /// Short name for a pose's tracking result. The openvr crate's
@@ -460,14 +499,28 @@ fn trk_short(p: &openvr::TrackedDevicePose) -> &'static str {
     }
 }
 
-/// Extract `screen.phys_w/phys_h` from a daemon status JSON (None when the
-/// daemon has not reported geometry yet — e.g. an older daemon build).
+/// Extract the screen size in LOGICAL (stage) pixels from a daemon status
+/// JSON (None when the daemon has not reported geometry yet).
+///
+/// Coordinate space — verified 2026-12-10 by two-point experiment: the
+/// daemon's `abs` command space (and therefore the EIS absolute device as
+/// Mutter maps it) is LOGICAL/stage pixels, 1:1 with `global.get_pointer()`
+/// (abs 960 540 → pointer (960.0, 540.0); abs 2752.8 → (2752.0, 650.0)).
+/// The daemon reports PHYSICAL mode + scale from Mutter DisplayConfig, so
+/// logical = physical / scale. (An earlier note claiming "abs = physical
+/// pixels" was wrong — the app-matrix tests passed because they sent
+/// logical coordinates.)
 fn parse_screen(status: &str) -> Option<(f64, f64)> {
     let v: serde_json::Value = serde_json::from_str(status).ok()?;
     let s = v.get("screen")?;
     let w = s.get("phys_w")?.as_u64()? as f64;
     let h = s.get("phys_h")?.as_u64()? as f64;
-    if w > 0.0 && h > 0.0 { Some((w, h)) } else { None }
+    let scale = s.get("scale")?.as_f64().unwrap_or(1.0);
+    if w > 0.0 && h > 0.0 && scale > 0.0 {
+        Some((w / scale, h / scale))
+    } else {
+        None
+    }
 }
 
 // ---------------------------------------------------------------- live mode
@@ -475,21 +528,24 @@ fn parse_screen(status: &str) -> Option<(f64, f64)> {
 /// `vr-forward forward` — read the live SteamVR controller state and forward
 /// mapped commands to the bridge. Runs until interrupted (Ctrl-C).
 pub fn run_forward() {
+    // non-blocking logger first: the live loop must never stall on
+    // journal/stdout backpressure (the 2026-12-10 66-second freeze)
+    log::init();
     let sock = bridge_socket();
     let verbose = std::env::args().any(|a| a == "--verbose");
 
     let mut bridge = match BridgeClient::connect(&sock) {
         Ok(b) => b,
         Err(e) => {
-            eprintln!("vr-forward: cannot connect to bridge socket {sock}: {e}");
-            eprintln!("-> Is the bridge daemon running? (scripts/check-vr-stack.sh)");
+            flog!("vr-forward: cannot connect to bridge socket {sock}: {e}");
+            flog!("-> Is the bridge daemon running? (scripts/check-vr-stack.sh)");
             std::process::exit(1);
         }
     };
     let st = bridge.send("status").unwrap_or_default();
     if !st.contains("\"state\":\"ready\"") {
-        eprintln!("vr-forward: bridge not ready ({st})");
-        eprintln!("-> approve the portal consent dialog / wait for state=ready");
+        flog!("vr-forward: bridge not ready ({st})");
+        flog!("-> approve the portal consent dialog / wait for state=ready");
         std::process::exit(1);
     }
     // Screen geometry from the daemon (which reads Mutter DisplayConfig):
@@ -501,15 +557,15 @@ pub fn run_forward() {
     let ctx = match unsafe { vr_init(ApplicationType::Other) } {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("vr-forward: VR_Init failed: {e}");
-            eprintln!("-> Is SteamVR running? Start your VR session, then re-run.");
+            flog!("vr-forward: VR_Init failed: {e}");
+            flog!("-> Is SteamVR running? Start your VR session, then re-run.");
             std::process::exit(1);
         }
     };
     let sys = match ctx.system() {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("vr-forward: IVRSystem unavailable: {e}");
+            flog!("vr-forward: IVRSystem unavailable: {e}");
             std::process::exit(1);
         }
     };
@@ -524,15 +580,15 @@ pub fn run_forward() {
         right = sys.tracked_device_index_for_controller_role(TrackedControllerRole::RightHand);
     }
     if left.is_none() && right.is_none() {
-        eprintln!("vr-forward: no controller roles found.");
-        eprintln!("-> The driver may expose input only via the action API;");
-        eprintln!("   run `vr-forward probe` and see docs/PSVR2_INPUT_SURFACE.md §5.");
+        flog!("vr-forward: no controller roles found.");
+        flog!("-> The driver may expose input only via the action API;");
+        flog!("   run `vr-forward probe` and see docs/PSVR2_INPUT_SURFACE.md §5.");
         std::process::exit(1);
     }
 
-    println!("[forward] bridge ready; controllers left={left:?} right={right:?}");
-    println!("[forward] buttons: R2/L2=hold button (tap=click, double-tap=double-click, hold+stick=drag)  R1/L1(grip)=right-click  left-stick=scroll  (Ctrl-C to stop)");
-    println!("[study] event + 5 Hz pose logging active — data lands in the journal: grep '\\[study\\]'");
+    flog!("[forward] bridge ready; controllers left={left:?} right={right:?}");
+    flog!("[forward] buttons: R2/L2=hold button (tap=click, double-tap=double-click, hold+stick=drag)  R1/L1(grip)=right-click  left-stick=scroll  (Ctrl-C to stop)");
+    flog!("[study] event + 5 Hz pose logging active — data lands in the journal: grep '\\[study\\]'");
 
     // Input read path: the action API (IVRInput). The legacy
     // GetControllerState path is deprecated and never returned state on
@@ -544,11 +600,11 @@ pub fn run_forward() {
     // back to the legacy path (other drivers may still populate it).
     let mut action_reader = match actions::ActionReader::new(&ctx) {
         Ok(r) => {
-            println!("[forward] input source: action API (manifest registered; bindings: playstation_vr2_sense)");
+            flog!("[forward] input source: action API (manifest registered; bindings: playstation_vr2_sense)");
             Some(r)
         }
         Err(e) => {
-            eprintln!("[forward] action API unavailable ({e}) — legacy controller_state fallback");
+            flog!("[forward] action API unavailable ({e}) — legacy controller_state fallback");
             None
         }
     };
@@ -571,17 +627,17 @@ pub fn run_forward() {
     let mut laser_active = laser_wanted && screen.is_some();
     if laser_active {
         let (sw, sh) = screen.unwrap();
-        println!("[forward] LASER mode: right-controller direction → absolute pointer \
-                  (cone ±{:.0}°, screen {}x{} px, EMA {:.2}, deadband {:.1}px) — the \
-                  GNOME cursor follows the laser; clicks land where it points",
+        flog!("[forward] LASER mode: right-controller direction → absolute pointer \
+                  (cone ±{:.0}°, screen {}x{} logical px, EMA {:.2}, deadband {:.1}px) — \
+                  the GNOME cursor follows the laser; clicks land where it points",
                  cfg.laser.cone_half_deg, sw as u32, sh as u32,
                  cfg.laser.smooth_alpha, cfg.laser.deadband_px);
     } else if cfg.laser_enabled {
-        eprintln!("[forward] WARNING: laser mode requested but the daemon reports no \
+        flog!("[forward] WARNING: laser mode requested but the daemon reports no \
                    screen geometry — stick-pointer fallback until a status retry \
                    delivers it");
     } else {
-        println!("[forward] laser mode disabled (GNOME_VR_LASER) — right-stick pointer");
+        flog!("[forward] laser mode disabled (GNOME_VR_LASER) — right-stick pointer");
     }
     // Preflight: controller/headset tracking state, logged once. A sleeping
     // or unconnected Sense controller shows up here as an invalid pose with
@@ -601,7 +657,7 @@ pub fn run_forward() {
             Some(p) => format!("valid={} trk={}", p.pose_is_valid(), trk_short(p)),
             None => "n/a".into(),
         };
-        println!("[forward] preflight: HMD {hmd} | L {} | R {} — trk must be OK; \
+        flog!("[forward] preflight: HMD {hmd} | L {} | R {} — trk must be OK; \
                   if not, press the PS button on the Sense controller(s) and wear the headset",
                  rep(left), rep(right));
     }
@@ -625,12 +681,18 @@ pub fn run_forward() {
         std::collections::VecDeque::new();
     let mut not_ready = false;
     let mut suppressed = 0u64;
-    // controller/headset tracking diagnostics (2026-12-10 failure mode:
-    // unconnected controllers → invalid poses → laser silently idle)
+    // controller/headset tracking + liveness diagnostics (the 2026-12-10
+    // sessions read frozen/invalid poses from unvalidated device slots and
+    // had no way to see it — these make the code's own state observable)
     let mut ctl_bad_since: Option<Instant> = None;
-    let mut warned_ctl_untracked = false;
+    let mut warned_ctl_unusable = false;
+    let mut last_role_check = Instant::now();
+    let mut prev_ctl_mat: Option<[[f32; 4]; 3]> = None;
+    let mut frozen_since: Option<Instant> = None;
+    let mut warned_frozen = false;
     let mut trk_r: &'static str = "n/a";
     let mut trk_h: &'static str = "n/a";
+    let mut ev_lim = EvLimiter::new();
     // frozen-action-value detection
     let mut last_sample: Option<actions::ActionSample> = None;
     let mut stuck_since: Option<Instant> = None;
@@ -660,10 +722,29 @@ pub fn run_forward() {
             ),
         };
 
+        // ---- controller roles: re-resolve every second (my code must not
+        // trust a stale index — devices can appear/disappear mid-session;
+        // a frozen read from a dead slot is how the 2026-12-10 sessions
+        // looked, and re-resolution is my code's recovery path) ----
+        if now.duration_since(last_role_check) >= Duration::from_secs(1) {
+            last_role_check = now;
+            let nl = sys.tracked_device_index_for_controller_role(TrackedControllerRole::LeftHand);
+            let nr = sys.tracked_device_index_for_controller_role(TrackedControllerRole::RightHand);
+            if nl != left || nr != right {
+                flog!("[forward] controller roles re-resolved: left {left:?} -> {nl:?}, \
+                       right {right:?} -> {nr:?}");
+                left = nl;
+                right = nr;
+            }
+        }
+
         // ---- laser pointing: controller direction → absolute pointer ----
         // The single shared pointer is moved to where the laser points, so
-        // clicks land there (root-cause fix for "clicks work on the other
-        // cursor"). Invalid/lost tracking → None → stick fallback this frame.
+        // clicks land there. Unusable controller pose → None → stick
+        // fallback this frame. A momentarily invalid head pose no longer
+        // stops the mapping (the yaw is latched inside LaserPointer — the
+        // old same-frame requirement discarded valid controller input on
+        // every one of the 163 study samples in the 2026-12-10 sessions).
         let mut laser_hit: Option<(f64, f64)> = None;
         if laser_active {
             let (sw, sh) = screen.unwrap();
@@ -671,50 +752,67 @@ pub fn run_forward() {
                 TrackingUniverseOrigin::Standing, 0.0);
             let hmd_pose = poses.first();
             let ctl_pose = right.and_then(|ri| poses.get(ri.0 as usize));
-            match ctl_pose {
-                Some(cp) if cp.pose_is_valid() => {
-                    ctl_bad_since = None;
-                    trk_r = trk_short(cp);
-                    trk_h = hmd_pose.map(trk_short).unwrap_or("n/a");
-                    let cm = cp.device_to_absolute_tracking();
-                    // head pose may be momentarily invalid — the latched yaw
-                    // inside LaserPointer keeps the mapping alive (the
-                    // 2026-12-10 sessions failed on exactly this)
-                    let hm = hmd_pose
-                        .filter(|p| p.pose_is_valid())
-                        .map(|p| p.device_to_absolute_tracking());
-                    laser_hit = laser_ptr.step(hm, cm, sw, sh, &laser_cfg);
-                }
-                _ => {
-                    laser_ptr.invalid_streak += 1;
-                    // 2026-12-10 failure mode, made loud: the Sense
-                    // controllers were not connected over Bluetooth (the
-                    // launcher's BT-disconnect-on-exit trap); hand tracking
-                    // silently substituted the controller roles and every
-                    // pose read invalid all session.
-                    if ctl_bad_since.is_none() {
-                        ctl_bad_since = Some(now);
+            trk_h = hmd_pose.map(trk_short).unwrap_or("n/a");
+            trk_r = ctl_pose.map(trk_short).unwrap_or("n/a");
+            // usable = valid pose AND tracking result OK — a pose reported
+            // by a device that is not tracking OK is stale; don't map it
+            let ctl_ok = ctl_pose
+                .map(|p| p.pose_is_valid() && trk_short(p) == "OK")
+                .unwrap_or(false);
+            if let Some(cp) = ctl_pose.filter(|_| ctl_ok) {
+                ctl_bad_since = None;
+                let cm = cp.device_to_absolute_tracking();
+                // frozen-pose detection: byte-identical controller matrix
+                // for >5 s means the device slot being read is not
+                // delivering live data — hold output idle and say so
+                // (silently mapping a dead input is worse than idling)
+                if prev_ctl_mat == Some(*cm) {
+                    if frozen_since.is_none() {
+                        frozen_since = Some(now);
                     }
-                    trk_r = ctl_pose.map(trk_short).unwrap_or("n/a");
-                    if !warned_ctl_untracked
-                        && ctl_bad_since.map(|t| now.duration_since(t) >= Duration::from_secs(10)) == Some(true)
+                    if !warned_frozen
+                        && frozen_since.map(|t| now.duration_since(t) >= Duration::from_secs(5)) == Some(true)
                     {
-                        eprintln!("[forward] WARNING: right-controller pose invalid for 10 s \
-                                   (tracking={}) — the Sense controller is probably not \
-                                   connected over Bluetooth. The launcher preflight says \
-                                   'paired but not connected: press its PS button'. Hand \
-                                   tracking may be substituting the controller role. Laser \
-                                   mode is idle until the controller tracks.", trk_r);
-                        warned_ctl_untracked = true;
+                        flog!("[forward] WARNING: right-controller pose byte-identical for \
+                               5 s — the device slot being read is not delivering live data; \
+                               laser output is held idle");
+                        warned_frozen = true;
                     }
+                } else {
+                    frozen_since = None;
+                }
+                prev_ctl_mat = Some(*cm);
+                let hm = hmd_pose
+                    .filter(|p| p.pose_is_valid())
+                    .map(|p| p.device_to_absolute_tracking());
+                laser_hit = laser_ptr.step(hm, cm, sw, sh, &laser_cfg);
+            } else {
+                laser_ptr.invalid_streak += 1;
+                prev_ctl_mat = None;
+                frozen_since = None;
+                if ctl_bad_since.is_none() {
+                    ctl_bad_since = Some(now);
+                }
+                if !warned_ctl_unusable
+                    && ctl_bad_since.map(|t| now.duration_since(t) >= Duration::from_secs(10)) == Some(true)
+                {
+                    flog!("[forward] WARNING: no usable right-controller pose for 10 s \
+                           (valid={}, trk={}) — laser idle. My code state: roles re-resolve \
+                           every second, head yaw is latched, and the mapping activates \
+                           automatically on the first usable pose.",
+                          ctl_pose.map(|p| p.pose_is_valid()).unwrap_or(false), trk_r);
+                    warned_ctl_unusable = true;
                 }
             }
             laser_ptr.reset_smoothing();
         }
 
-        // ---- study logging (laser-mode research; observational only) ----
+        // ---- study logging (observational only; rate-limited so an event
+        // flood can never contribute to log backpressure) ----
         while let Some(ev) = sys.poll_next_event() {
-            study_event(study_t0.elapsed().as_millis() as u64, &ev);
+            if ev_lim.allow() {
+                study_event(study_t0.elapsed().as_millis() as u64, &ev);
+            }
         }
         if now.duration_since(last_pose_log) >= Duration::from_millis(200) {
             last_pose_log = now;
@@ -723,7 +821,7 @@ pub fn run_forward() {
         }
 
         if ls.is_none() && rs.is_none() && !warned_no_state {
-            eprintln!("[forward] WARNING: controller_state() is None for both hands — the \
+            flog!("[forward] WARNING: controller_state() is None for both hands — the \
                        legacy view may not be populated. Check `vr-forward probe`; \
                        continuing to try...");
             warned_no_state = true;
@@ -736,14 +834,14 @@ pub fn run_forward() {
                 Some(s) => {
                     action_none_streak = 0;
                     if !first_sample_logged {
-                        println!("[forward] action API live — first sample: trig=({:.2},{:.2}) \
+                        flog!("[forward] action API live — first sample: trig=({:.2},{:.2}) \
                                   ptr=({:.2},{:.2}) scr=({:.2},{:.2}) click={}/{}",
                                  s.trigger_r, s.trigger_l, s.pointer.x, s.pointer.y,
                                  s.scroll.x, s.scroll.y, s.click_r, s.click_l);
                         first_sample_logged = true;
                     }
                     if !input_confirmed && actions::sample_active(s) {
-                        println!("[forward] INPUT CONFIRMED — physical controller input is \
+                        flog!("[forward] INPUT CONFIRMED — physical controller input is \
                                   flowing through the action API");
                         input_confirmed = true;
                     }
@@ -760,7 +858,7 @@ pub fn run_forward() {
                             && stuck_since.map(|t| now.duration_since(t) >= Duration::from_secs(20)) == Some(true)
                             && actions::sample_active(s)
                         {
-                            eprintln!("[forward] WARNING: action values unchanged for 20 s \
+                            flog!("[forward] WARNING: action values unchanged for 20 s \
                                        while active — the read path is likely returning \
                                        defaults (no live input source: are the controllers \
                                        connected and awake?)");
@@ -774,7 +872,7 @@ pub fn run_forward() {
                 None => {
                     action_none_streak += 1;
                     if action_none_streak >= 50 && !warned_action_none {
-                        eprintln!("[forward] WARNING: action read() returned no data for ~5 s — \
+                        flog!("[forward] WARNING: action read() returned no data for ~5 s — \
                                    the manifest/binding may not have loaded (check the SteamVR \
                                    log for 'Workshop' binding loads for this app)");
                         warned_action_none = true;
@@ -788,7 +886,7 @@ pub fn run_forward() {
         while let Some((pcmd, enq)) = pending.front().cloned() {
             if now.duration_since(enq) > pending_ttl {
                 pending.pop_front();
-                eprintln!("[forward] pending '{pcmd}' expired after {pending_ttl:?} — dropped");
+                flog!("[forward] pending '{pcmd}' expired after {pending_ttl:?} — dropped");
                 continue;
             }
             match bridge.send(&pcmd) {
@@ -797,16 +895,16 @@ pub fn run_forward() {
                     not_ready = false;
                     ncmd += 1;
                     if verbose {
-                        println!("[forward] -> {pcmd} = {r} (pending retry)");
+                        flog!("[forward] -> {pcmd} = {r} (pending retry)");
                     }
                 }
                 Ok(r) if r.contains("not ready") => break, // session still paused
                 Ok(r) => {
                     pending.pop_front();
-                    eprintln!("[forward] bridge replied '{r}' to pending '{pcmd}'");
+                    flog!("[forward] bridge replied '{r}' to pending '{pcmd}'");
                 }
                 Err(e) => {
-                    eprintln!("[forward] bridge send failed: {e}; exiting");
+                    flog!("[forward] bridge send failed: {e}; exiting");
                     std::process::exit(1);
                 }
             }
@@ -823,7 +921,7 @@ pub fn run_forward() {
                 if critical {
                     if pending.len() >= pending_cap {
                         let old = pending.pop_front();
-                        eprintln!("[forward] pending overflow — dropped oldest \
+                        flog!("[forward] pending overflow — dropped oldest \
                                    '{:?}'", old.map(|(s, _)| s));
                     }
                     pending.push_back((c, now));
@@ -836,11 +934,11 @@ pub fn run_forward() {
                 Ok(r) => {
                     ncmd += 1;
                     if verbose {
-                        println!("[forward] -> {c} = {r}");
+                        flog!("[forward] -> {c} = {r}");
                     }
                     if r.contains("not ready") {
                         if !not_ready {
-                            eprintln!("[forward] session not ready ({r}) — buffering \
+                            flog!("[forward] session not ready ({r}) — buffering \
                                        state-critical commands");
                         }
                         not_ready = true;
@@ -850,11 +948,11 @@ pub fn run_forward() {
                             suppressed += 1;
                         }
                     } else if !r.starts_with("OK") {
-                        eprintln!("[forward] bridge replied '{r}' to '{c}'");
+                        flog!("[forward] bridge replied '{r}' to '{c}'");
                     }
                 }
                 Err(e) => {
-                    eprintln!("[forward] bridge send failed: {e}; exiting");
+                    flog!("[forward] bridge send failed: {e}; exiting");
                     std::process::exit(1);
                 }
             }
@@ -868,7 +966,7 @@ pub fn run_forward() {
                     if let Some(s) = parse_screen(&r) {
                         screen = Some(s);
                         laser_active = true;
-                        println!("[forward] screen geometry acquired {}x{} — LASER mode \
+                        flog!("[forward] screen geometry acquired {}x{} — LASER mode \
                                   active (cone ±{:.0}°)", s.0 as u32, s.1 as u32,
                                  laser_cfg.cone_half_deg);
                     }
@@ -885,21 +983,21 @@ pub fn run_forward() {
                 }
             };
             match &action_sample {
-                Some(s) => println!(
+                Some(s) => flog!(
                     "[forward] {:>4}s cmds={ncmd} src=actions \
                      trig=({:.2},{:.2}) ptr=({:.2},{:.2}) scr=({:.2},{:.2}) \
-                     click={}/{} pending={} suppressed={} laser={} trk=R:{} H:{}",
+                     click={}/{} pending={} suppressed={} evd={} laser={} trk=R:{} H:{}",
                     last_beat.elapsed().as_secs(), s.trigger_r, s.trigger_l,
                     s.pointer.x, s.pointer.y, s.scroll.x, s.scroll.y,
-                    s.click_r, s.click_l, pending.len(), suppressed, laser_desc,
-                    trk_r, trk_h),
+                    s.click_r, s.click_l, pending.len(), suppressed, ev_lim.dropped,
+                    laser_desc, trk_r, trk_h),
                 None => {
                     let lp = ls.map(|s| s.packet_num).unwrap_or(0);
                     let rp = rs.map(|s| s.packet_num).unwrap_or(0);
-                    println!("[forward] {:>4}s cmds={ncmd} packets L={lp} R={rp} \
-                              pending={} suppressed={} laser={} trk=R:{} H:{}",
+                    flog!("[forward] {:>4}s cmds={ncmd} packets L={lp} R={rp} \
+                              pending={} suppressed={} evd={} laser={} trk=R:{} H:{}",
                              last_beat.elapsed().as_secs(), pending.len(), suppressed,
-                             laser_desc, trk_r, trk_h);
+                             ev_lim.dropped, laser_desc, trk_r, trk_h);
                 }
             }
             last_beat = Instant::now();
@@ -942,13 +1040,13 @@ pub fn run_sim() {
     let mut bridge = match BridgeClient::connect(&sock) {
         Ok(b) => b,
         Err(e) => {
-            eprintln!("sim: cannot connect to bridge {sock}: {e}");
+            flog!("sim: cannot connect to bridge {sock}: {e}");
             std::process::exit(1);
         }
     };
     let st = bridge.send("status").unwrap_or_default();
     if !st.contains("\"state\":\"ready\"") {
-        eprintln!("sim: bridge not ready ({st})");
+        flog!("sim: bridge not ready ({st})");
         std::process::exit(1);
     }
 
@@ -1000,19 +1098,19 @@ pub fn run_sim() {
     for (label, l, r) in script {
         now += Duration::from_millis(100);
         let cmds = fwd.step(Some(&l), Some(&r), now, Duration::from_millis(100));
-        println!("[sim] {label}:");
+        flog!("[sim] {label}:");
         if cmds.is_empty() {
-            println!("[sim]   (no commands — correct for this frame)");
+            flog!("[sim]   (no commands — correct for this frame)");
         }
         for c in &cmds {
             match bridge.send(c) {
-                Ok(resp) => println!("[sim]   -> {c}  => {resp}"),
-                Err(e) => println!("[sim]   -> {c}  => SEND FAILED: {e}"),
+                Ok(resp) => flog!("[sim]   -> {c}  => {resp}"),
+                Err(e) => flog!("[sim]   -> {c}  => SEND FAILED: {e}"),
             }
         }
         std::thread::sleep(Duration::from_millis(120));
     }
-    println!("[sim] done.");
+    flog!("[sim] done.");
 }
 
 #[cfg(test)]
@@ -1254,4 +1352,108 @@ mod tests {
         let cmds = f.step(None, None, Instant::now(), Duration::from_millis(100));
         assert!(cmds.is_empty());
     }
+}
+
+// ---------------------------------------------------------------- laser-test
+
+/// `vr-forward laser-test [--click]` — prove the laser pipeline END-TO-END
+/// without OpenVR/VR: synthetic head + controller poses through the REAL
+/// `laser::LaserPointer` code → `abs` (and optionally `click`) to the live
+/// bridge daemon. The harness (tests/run-laser-e2e.sh) then verifies the
+/// GNOME pointer physically moved to the printed coordinates via the
+/// extension diagnostics D-Bus — effect-level proof of the whole chain
+/// except the OpenVR pose feed itself.
+///
+/// Exit 0 + "LASER-TEST OK" on success. Prints machine-readable lines:
+///   HIT x=<px> y=<px> screen=<w>x<h>
+pub fn run_laser_test() {
+    log::init();
+    let do_click = std::env::args().any(|a| a == "--click");
+    let sock = bridge_socket();
+    let mut bridge = match BridgeClient::connect(&sock) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("laser-test: cannot connect to bridge {sock}: {e}");
+            std::process::exit(1);
+        }
+    };
+    let st = bridge.send("status").unwrap_or_default();
+    let (sw, sh) = match parse_screen(&st) {
+        Some(s) => s,
+        None => {
+            eprintln!("laser-test: daemon reports no screen geometry — refusing to guess");
+            std::process::exit(1);
+        }
+    };
+    // sw/sh are LOGICAL (stage) pixels — the daemon's abs space (verified
+    // 1:1 against global.get_pointer(), see parse_screen).
+
+    // Synthetic poses, OpenVR convention (forward = −col 2, translation col 3).
+    // Head: identity rotation (facing −Z), eye at (0, 1.6, 0).
+    let hmd: [[f32; 4]; 3] = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 1.6],
+        [0.0, 0.0, 1.0, 0.0],
+    ];
+    // Right controller: pointing 20° right (+X) and 10° up, at (0.2, 1.4, −0.3).
+    let yaw = 20f32.to_radians();
+    let pitch = 10f32.to_radians();
+    let f = (yaw.sin() * pitch.cos(), pitch.sin(), -yaw.cos() * pitch.cos());
+    // orthonormalize: right = normalize(f × world_up), up = right × f
+    let mut r = (-f.2, 0.0f32, f.0);
+    let rn = (r.0 * r.0 + r.2 * r.2).sqrt();
+    r = (r.0 / rn, 0.0, r.2 / rn);
+    let u = (r.1 * f.2 - r.2 * f.1, r.2 * f.0 - r.0 * f.2, r.0 * f.1 - r.1 * f.0);
+    let ctl: [[f32; 4]; 3] = [
+        [r.0, u.0, -f.0, 0.2],
+        [r.1, u.1, -f.1, 1.4],
+        [r.2, u.2, -f.2, -0.3],
+    ];
+
+    // Deterministic settings: no smoothing, no deadband (first hit sends).
+    let cfg = laser::LaserCfg {
+        smooth_alpha: 1.0,
+        deadband_px: 0.0,
+        ..Default::default()
+    };
+    let mut lp = laser::LaserPointer::new();
+    let hit = match lp.step(Some(&hmd), &ctl, sw, sh, &cfg) {
+        Some(h) => h,
+        None => {
+            eprintln!("laser-test: FATAL — mapping produced no hit for a forward-pointing ray");
+            std::process::exit(1);
+        }
+    };
+    println!("HIT x={:.1} y={:.1} screen={sw}x{sh}", hit.0, hit.1);
+
+    let resp = bridge.send(&format!("abs {:.1} {:.1}", hit.0, hit.1)).unwrap_or_default();
+    println!("ABS -> {resp}");
+    if !resp.starts_with("OK") {
+        eprintln!("laser-test: FAIL — daemon rejected the abs command");
+        std::process::exit(1);
+    }
+
+    if do_click {
+        std::thread::sleep(Duration::from_millis(300));
+        let before = status_clicks(&mut bridge);
+        let resp = bridge.send("click").unwrap_or_default();
+        println!("CLICK -> {resp}");
+        std::thread::sleep(Duration::from_millis(300));
+        let after = status_clicks(&mut bridge);
+        println!("CLICKS {before} -> {after}");
+        if !resp.starts_with("OK") || after <= before {
+            eprintln!("laser-test: FAIL — click did not register");
+            std::process::exit(1);
+        }
+    }
+    println!("LASER-TEST OK");
+}
+
+/// stats.clicks from the daemon status (for the click proof).
+fn status_clicks(bridge: &mut BridgeClient) -> u64 {
+    let s = bridge.send("status").unwrap_or_default();
+    serde_json::from_str::<serde_json::Value>(&s)
+        .ok()
+        .and_then(|v| v["stats"]["clicks"].as_u64())
+        .unwrap_or(0)
 }

@@ -109,7 +109,10 @@ to be computed from **poses + geometry**, not from events. Implementation
 map — the controller's pointing direction (−Z column of its OpenVR pose
 matrix) relative to the head's yaw frame, ±40° cone → full screen width,
 aspect-corrected vertically, EMA-smoothed, deadband-gated, emitted as
-`abs <x> <y>` in physical pixels. Direction-only (not ray/plane
+`abs <x> <y>` in logical (stage) pixels — the daemon's abs space, verified
+1:1 against `global.get_pointer()` on 2026-12-10 (an earlier "physical
+pixels" note was wrong; the app-matrix tests passed because they sent
+logical coordinates). Direction-only (not ray/plane
 intersection) on purpose: a true ray from the controller's position would
 put the pointer below center for a chest-height hold (parallax). The
 screen's physical resolution comes from the daemon
@@ -149,9 +152,13 @@ Tooling fixes made along the way (committed):
 
 - Display: LG 4K 3840×2160 @ 59.997, scale **1.25** → logical **3072×1728**;
   single monitor, DP-1.
-- Bridge `abs` coordinates: **physical pixels** (×scale from logical);
-  `rel` is space-independent. (docs/VR_INPUT_PROTOCOL.md "Coordinate
-  spaces" — now resolved empirically.)
+- Bridge `abs` coordinates: **logical (stage) pixels**, 1:1 with
+  `global.get_pointer()` — re-verified 2026-12-10 by two-point experiment
+  (abs 960 540 → pointer (960.0, 540.0); abs 2752.8 → (2752.0, 650.0)).
+  The earlier "physical pixels" claim was WRONG (app-matrix tests sent
+  logical coordinates, which is why they passed). The daemon reports
+  physical mode + scale (Mutter DisplayConfig); consumers convert.
+  `rel` is space-independent.
 - Firefox does not expose an AT-SPI tree here (`toolkit-accessibility`
   false; not in the a11y bus app list) — capture-based or human-oracle
   verification only for Firefox.
