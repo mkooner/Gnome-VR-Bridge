@@ -783,12 +783,37 @@ pub fn run_forward() {
     // retry delivers it (see the 5 s beat).
     let mut screen: Option<(f64, f64)> = parse_screen(&st);
 
-    let ctx = match unsafe { vr_init(ApplicationType::Other) } {
-        Ok(c) => c,
-        Err(e) => {
-            flog!("vr-forward: VR_Init failed: {e}");
-            flog!("-> Is SteamVR running? Start your VR session, then re-run.");
-            std::process::exit(1);
+    // VR_Init fails TRANSIENTLY while SteamVR is still coming up: the daemon
+    // spawns us the moment it sees the runtime, but the HMD may not be ready
+    // for IVRSystem yet ("Hmd Not Found (108)"). The 2026-12-11 sessions hit a
+    // crash-loop — VR_Init failed ~2 s after each start, the daemon respawned,
+    // and vrwatch gives up after 10 consecutive failures (VR input dead until
+    // vrserver restarts). Retry on a bounded window instead of exiting; only
+    // give up if the runtime never becomes available.
+    let vr_timeout = Duration::from_secs(30);
+    let vr_started = Instant::now();
+    let mut attempt = 0u32;
+    let ctx = loop {
+        attempt += 1;
+        match unsafe { vr_init(ApplicationType::Other) } {
+            Ok(c) => break c,
+            Err(e) => {
+                let elapsed = vr_started.elapsed();
+                if elapsed >= vr_timeout {
+                    flog!("vr-forward: VR_Init failed after {:.0}s ({} attempts): \
+                           {e:?} — is SteamVR running and the HMD awake?",
+                          elapsed.as_secs_f32(), attempt);
+                    std::process::exit(1);
+                }
+                // First failure + roughly every 2 s (4th attempt at 500 ms) so
+                // the journal stays readable during a slow SteamVR start.
+                if attempt == 1 || attempt % 4 == 0 {
+                    flog!("vr-forward: VR_Init not ready yet ({e:?}) — retrying \
+                           ({:.0}s/{:.0}s)",
+                          elapsed.as_secs_f32(), vr_timeout.as_secs_f32());
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
         }
     };
     let sys = match ctx.system() {
