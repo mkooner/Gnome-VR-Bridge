@@ -1042,6 +1042,21 @@ pub fn run_forward() {
     // fallback. `calib_runner` is the interactive two-anchor state machine,
     // started by the extension's calibrate request.
     let mut calib: Option<calibration::StoredCalibration> = load_calibration();
+    // Sanity-gate the PERSISTED calibration before trusting it. A degenerate
+    // fit (the 2026-12-11 01:24 inversion, sx=-12515 = 4× screen width) was
+    // mirrored into ~/.config and re-loaded every session, driving the pointer
+    // backwards. Reject it here → the reliable cone mapping drives instead.
+    // The per-frame valid_for check below is the belt-and-braces second gate.
+    if let Some((sw, sh)) = screen {
+        if let Some(c) = calib.as_ref() {
+            if !c.valid_for(sw, sh) {
+                flog!("[forward] CALIB-REJECTED: persisted fit is degenerate \
+                       (sx={:.1} sy={:.1}) — cone mapping will drive; re-calibrate",
+                      c.sx, c.sy);
+                calib = None;
+            }
+        }
+    }
     let mut desktop_handle: Option<u64> = calib.as_ref().map(|c| c.desktop_handle);
     let mut calib_runner: Option<calibration::CalibRunner> = None;
     if let Some(c) = calib.as_ref() {

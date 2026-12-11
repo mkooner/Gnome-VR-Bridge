@@ -96,17 +96,23 @@ pub fn fit_affine(
 }
 
 /// Is the rectangle the unit UV square maps to a plausible fraction of the
-/// screen? The desktop overlay spans (roughly) the whole screen, so its
-/// |sx|,|sy| are within a small factor of w,h. A small SteamVR UI overlay's
-/// UVs would imply a tiny (or, if its UV range is narrow, an enormous) screen
-/// extent. Accept [w/8, 8w] × [h/8, 8h] — generous, but rejects the wild.
+/// screen? The desktop overlay spans (roughly) the whole screen, so |sx|,|sy|
+/// are within a small factor of w,h — but the overlay's UV range is compressed
+/// (the 2026-12-10 23:11 log: V spans only [0.44,0.89]), so the scale can
+/// legitimately exceed the screen by ~2×. An ILL-CONDITIONED fit (two anchors
+/// barely separated in UV) instead produces a PATHOLOGICAL scale: the
+/// 2026-12-11 01:24 inversion fitted sx=-12515 (4.07× the screen WIDTH) from a
+/// Δu of 0.098, which drove the pointer backwards on both axes. The old 8×
+/// bound admitted it; the 3× width / 4× height bound rejects it while keeping
+/// every observed genuine fit (≤1.3× width, ≤3.1× height). A false reject is
+/// always safe — the caller falls back to the cone mapping.
 pub fn plausible_rect(m: &AffineMap, w: f64, h: f64) -> bool {
     let ((x0, y0), (x1, y1)) = m.unit_rect();
     let rw = x1 - x0;
     let rh = y1 - y0;
     rw.is_finite() && rh.is_finite()
-        && rw >= w / 8.0 && rw <= 8.0 * w
-        && rh >= h / 8.0 && rh <= 8.0 * h
+        && rw >= w / 8.0 && rw <= 3.0 * w
+        && rh >= h / 8.0 && rh <= 4.0 * h
 }
 
 /// The persisted calibration (written to
@@ -180,11 +186,16 @@ impl StoredCalibration {
         }
     }
 
-    /// Is this calibration still valid for the current screen geometry?
-    /// (A resolution/scale change invalidates the UV→screen fit.)
+    /// Is this calibration still valid for the current screen geometry AND a
+    /// plausible UV→screen map? (A resolution/scale change invalidates the
+    /// fit.) The plausibility gate also rejects a POISONED persisted
+    /// calibration — the 2026-12-11 inversion (sx=-12515) survived in
+    /// ~/.config and was re-loaded every session; failing it here makes the
+    /// forwarder ignore it and fall back to the reliable cone mapping instead
+    /// of driving the pointer backwards.
     pub fn valid_for(&self, w: f64, h: f64) -> bool {
         (self.screen_w - w).abs() < 0.5 && (self.screen_h - h).abs() < 0.5
-            && self.sx.is_finite() && self.sy.is_finite()
+            && plausible_rect(&self.to_affine(), w, h)
     }
 }
 
@@ -533,6 +544,44 @@ mod tests {
         // a 2×2 px "overlay" is not
         let tiny = AffineMap { sx: 2.0, tx: 0.0, sy: 2.0, ty: 0.0 };
         assert!(!plausible_rect(&tiny, W, H));
+    }
+
+    /// The exact degenerate fit from the 2026-12-11 01:24 session (sx=-12515,
+    /// sy=-3910 — 4× screen width, both axes flipped) MUST be rejected, both
+    /// as a fresh fit and as a persisted calibration. This is the regression
+    /// test for the "cursor moves opposite to the laser" inversion.
+    #[test]
+    fn rejects_the_2026_12_11_degenerate_inversion() {
+        let bad = AffineMap {
+            sx: -12515.36, tx: 12285.64,
+            sy: -3910.55, ty: 2058.67,
+        };
+        assert!(!plausible_rect(&bad, W, H), "degenerate 4×-width fit rejected");
+        // a persisted calibration carrying those numbers fails valid_for →
+        // the forwarder ignores it and the cone mapping drives.
+        let stored = StoredCalibration {
+            sx: bad.sx, tx: bad.tx, sy: bad.sy, ty: bad.ty,
+            desktop_handle: 90194313223, screen_w: W, screen_h: H,
+            calibrated_at: 0,
+        };
+        assert!(!stored.valid_for(W, H), "poisoned persisted calibration rejected");
+        // ... while a genuine fit for the same geometry stays valid.
+        let good = StoredCalibration::from_fit(&identity_map(), 1, W, H);
+        assert!(good.valid_for(W, H), "genuine calibration valid");
+    }
+
+    /// A fit whose scales are within bounds but whose axes are merely flipped
+    /// (a legitimate V-flip) is still plausible — the gate must reject
+    /// DEGENERATE magnitudes, not orientation.
+    #[test]
+    fn plausible_rect_allows_legitimate_flip() {
+        // V flipped, magnitude == screen: sy = -H (rw=W, rh=H)
+        let flip = AffineMap { sx: W, tx: 0.0, sy: -H, ty: H };
+        assert!(plausible_rect(&flip, W, H));
+        // both axes flipped at screen magnitude (a real 180° overlay) is also
+        // plausible — only the MAGNITUDE bounds reject, not the sign.
+        let both = AffineMap { sx: -W, tx: W, sy: -H, ty: H };
+        assert!(plausible_rect(&both, W, H));
     }
 
     #[test]
