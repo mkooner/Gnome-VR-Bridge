@@ -29,17 +29,25 @@ pub fn aim_deg(t: f32) -> (f32, f32) {
     } else if t < 29.0 {
         (0.0, -24.0) // near bottom edge (y ≈ 1679)
     } else if t < 30.5 {
-        (45.0, 0.0) // beyond right cone → x clamps to W−1
+        (0.0, 50.0) // beyond the vertical cone (≈25.3°) → y=0: TRUE top edge
     } else if t < 32.0 {
-        (-45.0, 0.0) // beyond left cone → x clamps to 0
+        (0.0, -50.0) // beyond the vertical cone → y=H−1: TRUE bottom edge
+    } else if t < 33.5 {
+        (-45.0, 50.0) // corner: upper-left (0, 0)
+    } else if t < 35.0 {
+        (45.0, 50.0) // corner: upper-right (W−1, 0)
+    } else if t < 36.5 {
+        (-45.0, -50.0) // corner: lower-left (0, H−1)
+    } else if t < 38.0 {
+        (45.0, -50.0) // corner: lower-right (W−1, H−1)
     } else {
-        (0.0, 0.0) // center recovery; trigger pulse 33.5–33.9
+        (0.0, 0.0) // center recovery; trigger pulse 40.5–40.9
     }
 }
 
 /// Analog trigger_r: 1.0 during the click pulse window.
 pub fn trigger_r(t: f32) -> f32 {
-    if (33.5..33.9).contains(&t) {
+    if (40.5..40.9).contains(&t) {
         1.0
     } else {
         0.0
@@ -158,7 +166,7 @@ mod tests {
     /// encode the SAME trajectory. Change one, change both.
     #[test]
     fn aim_phases_pinned() {
-        let cases: [(f32, f32, f32); 14] = [
+        let cases: [(f32, f32, f32); 18] = [
             (0.5, 0.0, 0.0),    // center hold
             (3.9, 0.0, 0.0),
             (4.0, 0.0, 0.0),    // horizontal sweep start (sin 0)
@@ -170,9 +178,13 @@ mod tests {
             (25.0, 20.0, -15.0),  // diagonal lower-right hold
             (27.0, 0.0, 24.0),    // near top edge
             (28.0, 0.0, -24.0),   // near bottom edge
-            (30.0, 45.0, 0.0),    // beyond right cone
-            (31.0, -45.0, 0.0),   // beyond left cone
-            (34.0, 0.0, 0.0),    // center recovery
+            (29.5, 0.0, 50.0),    // beyond vertical cone: true top edge
+            (31.0, 0.0, -50.0),   // beyond vertical cone: true bottom edge
+            (32.5, -45.0, 50.0),  // corner upper-left
+            (34.0, 45.0, 50.0),   // corner upper-right
+            (35.5, -45.0, -50.0), // corner lower-left
+            (37.0, 45.0, -50.0),  // corner lower-right
+            (40.0, 0.0, 0.0),    // center recovery
         ];
         for (t, ey, ep) in cases {
             let (y, p) = aim_deg(t);
@@ -192,13 +204,13 @@ mod tests {
                     "discontinuity at t={b}: ({y1},{p1}) -> ({y2},{p2})");
         }
         // trigger pulse window
-        assert_eq!(trigger_r(33.4), 0.0);
-        assert_eq!(trigger_r(33.7), 1.0);
-        assert_eq!(trigger_r(34.0), 0.0);
+        assert_eq!(trigger_r(40.4), 0.0);
+        assert_eq!(trigger_r(40.7), 1.0);
+        assert_eq!(trigger_r(41.0), 0.0);
         // grips: never pressed in the scripted session (bindings: click_r
         // comes from R1, NOT the trigger — conflating them double-fired)
-        assert_eq!(grip_r(33.7), 0.0);
-        assert_eq!(grip_l(33.7), 0.0);
+        assert_eq!(grip_r(40.7), 0.0);
+        assert_eq!(grip_l(40.7), 0.0);
     }
 
     /// Round-trip: the root matrices this mock emits must carry the scripted
@@ -208,7 +220,8 @@ mod tests {
     /// positions would not be reached — this pins the mock's half.
     #[test]
     fn root_matrices_carry_the_scripted_aim() {
-        for t in [1.0f32, 5.5, 11.5, 17.0, 23.0, 25.0, 27.0, 28.0, 30.0, 31.0, 34.0] {
+        for t in [1.0f32, 5.5, 11.5, 17.0, 23.0, 25.0, 27.0, 28.0,
+                  29.5, 31.0, 32.5, 34.0, 35.5, 37.0, 40.0] {
             let (yaw, pitch) = aim_deg(t);
             let (yr, pr) = (yaw.to_radians(), pitch.to_radians());
             let aim = (yr.sin() * pr.cos(), pr.sin(), -yr.cos() * pr.cos());

@@ -36,8 +36,12 @@ def aim_deg(t):
     if t < 26: return (20, -15)
     if t < 27.5: return (0, 24)
     if t < 29: return (0, -24)
-    if t < 30.5: return (45, 0)
-    if t < 32: return (-45, 0)
+    if t < 30.5: return (0, 50)
+    if t < 32: return (0, -50)
+    if t < 33.5: return (-45, 50)
+    if t < 35: return (45, 50)
+    if t < 36.5: return (-45, -50)
+    if t < 38: return (45, -50)
     return (0, 0)
 
 def expected(w, h, yaw_deg, pitch_deg):
@@ -68,8 +72,10 @@ for line in open(SAMPLES):
 
 HOLDS = [(1.0, 4.0, "center"), (23.3, 24.0, "diagonal upper-left"),
          (25.3, 26.0, "diagonal lower-right"), (26.8, 27.5, "near top edge"),
-         (28.3, 29.0, "near bottom edge"), (29.8, 30.5, "right cone edge (clamp)"),
-         (31.3, 32.0, "left cone edge (clamp)"), (34.0, 36.5, "center recovery")]
+         (28.3, 29.0, "near bottom edge"), (29.8, 30.5, "true top edge (y=0)"),
+         (31.3, 32.0, "true bottom edge (y=H-1)"), (32.8, 33.5, "corner UL (0,0)"),
+         (34.3, 35.0, "corner UR (W-1,0)"), (35.8, 36.5, "corner LL (0,H-1)"),
+         (37.3, 38.0, "corner LR (W-1,H-1)"), (41.0, 42.8, "center recovery")]
 MOTION = [(4.0, 10.0, "horizontal sweep"), (10.0, 16.0, "vertical sweep"),
           (16.0, 22.0, "circle")]
 
@@ -118,7 +124,7 @@ print("\n=== stall / drift ===")
 stall = None
 run = 0
 for (t, px, py) in samples:
-    if t < 0 or t > 36.5:
+    if t < 0 or t > 42.8:
         continue
     e = expected(W, H, *aim_deg(t))
     d = math.hypot(px - e[0], py - e[1])
@@ -132,7 +138,7 @@ else:
 
 mid = [math.hypot(px - expected(W, H, *aim_deg(t))[0],
                   py - expected(W, H, *aim_deg(t))[1])
-       for (t, px, py) in samples if 0 <= t <= 36.5]
+       for (t, px, py) in samples if 0 <= t <= 42.8]
 if mid:
     half = mid[len(mid)//2:]
     med1 = sorted(mid[:len(mid)//2])[len(mid)//4]
@@ -150,7 +156,7 @@ try:
 except ValueError:
     d_clicks = d_buttons = -1
 # Exact button signature of the scripted session:
-#   R2 analog tap (33.5-33.9 s) -> "button down left" + "button up left"
+#   R2 analog tap (40.5-40.9 s) -> "button down left" + "button up left"
 #   = held-button primitives -> stats.buttons +2 (tap = click at app level)
 #   R1/L1 grips NOT pressed -> no atomic "click right" -> stats.clicks +0.
 # Any other signature means button conflation (the first mock run fired

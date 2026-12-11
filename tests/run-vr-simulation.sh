@@ -13,13 +13,15 @@
 #   pointer, sampled continuously via the diagnostics D-Bus and audited
 #   against the scripted aim by tests/vr-sim-analysis.py.
 #
-# Scripted session (~36 s): center hold → horizontal sweep → vertical sweep
-# → circle → two diagonal holds → top/bottom edge holds → beyond-cone edge
-# clamps (L/R) → center recovery with a trigger pulse (click). The right-
-# controller role index flips 2→3 at t=3 s to prove role re-resolution.
+# Scripted session (~43 s): center hold → horizontal sweep → vertical sweep
+# → circle → two diagonal holds → near-edge holds → TRUE-edge holds beyond
+# the vertical cone (y=0 / y=H−1) → all four CORNER holds (x AND y beyond
+# the cones → the screen edge is the only stop) → center recovery with a
+# trigger pulse (click). The right-controller role index flips 2→3 at t=3 s
+# to prove role re-resolution.
 #
 # Usage: bash tests/run-vr-simulation.sh
-# Note: the pointer is SHARED — this moves it for ~40 s. Do not run while
+# Note: the pointer is SHARED — this moves it for ~45 s. Do not run while
 # the physical mouse is in use.
 set -u
 cd "$(dirname "$0")/.."
@@ -68,11 +70,11 @@ echo "=== starting vr-forward forward against the mock runtime ==="
 VR_OVERRIDE="$RT" "$BIN" forward >"$LOG" 2>&1 &
 FPID=$!
 
-# 4. sample the GNOME pointer continuously (every 0.2 s, ~40 s)
+# 4. sample the GNOME pointer continuously (every 0.2 s, ~43 s)
 python3 - <<'PY' &
 import subprocess, time, re
 out = open("/tmp/opencode/vr-sim-samples.tsv", "w")
-end = time.time() + 40
+end = time.time() + 43
 while time.time() < end:
     try:
         r = subprocess.run(
@@ -90,7 +92,7 @@ PY
 SAMPLER=$!
 
 # 5. let the scripted session finish, then stop the forwarder
-sleep 41
+sleep 43
 kill "$FPID" 2>/dev/null; wait "$FPID" 2>/dev/null
 kill "$SAMPLER" 2>/dev/null; wait "$SAMPLER" 2>/dev/null
 

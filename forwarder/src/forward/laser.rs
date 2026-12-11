@@ -398,6 +398,31 @@ mod tests {
         }
     }
 
+    /// Screen-edge saturation (2026-12-10 edge-audit): there are NO bounds
+    /// on pointer movement other than the screen itself — an aim beyond the
+    /// cone on BOTH axes must land exactly on the corner (the last
+    /// deliverable pixel), and the pointer stays pinned there while the aim
+    /// points past the edge. Vertical cone half-width ≈ 25.3° (16:9), so
+    /// ±50° pitch and ±45° yaw are past both cones.
+    #[test]
+    fn beyond_cone_aims_saturate_at_screen_corners() {
+        let cfg = LaserCfg::default();
+        let corners = [
+            (45.0f32, 50.0f32, W - 1.0, 0.0),     // upper-right
+            (-45.0, 50.0, 0.0, 0.0),              // upper-left
+            (45.0, -50.0, W - 1.0, H - 1.0),      // lower-right
+            (-45.0, -50.0, 0.0, H - 1.0),         // lower-left
+        ];
+        for (yaw, pitch, ex, ey) in corners {
+            let (pr, yr) = (pitch.to_radians(), yaw.to_radians());
+            let aim = (yr.sin() * pr.cos(), pr.sin(), -yr.cos() * pr.cos());
+            let ctl = root_with_aim(aim, (0.0, 1.0, 0.0), (0.25, 1.1, -0.35));
+            let (x, y) = raw_hit(yaw_ahead(), &ctl, W, H, &cfg).unwrap();
+            assert!((x - ex).abs() < 1e-6 && (y - ey).abs() < 1e-6,
+                    "aim ({yaw},{pitch}) → ({x},{y}), want corner ({ex},{ey})");
+        }
+    }
+
     #[test]
     fn ray_away_from_plane_returns_none() {
         let cfg = LaserCfg::default();

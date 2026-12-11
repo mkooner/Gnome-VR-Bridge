@@ -484,6 +484,74 @@ fn study_poses(sys: &System, left: Option<TrackedDeviceIndex>,
     flog!("[study] t={t_ms} pose hmd={} L={} R={} hit={}", fmt(&poses[0]), l, r, hit);
 }
 
+/// Is the controller pose usable for the direction-only laser mapping?
+///
+/// The mapping uses ONLY the pose's orientation (the aim direction); the
+/// controller's position never enters the math (laser.rs docs). The PSVR2
+/// driver reports `Fallback_RotationOnly` when position tracking drops but
+/// keeps a live IMU orientation (ovrn_controller.hpp:
+/// `position_tracked ? Running_OK : Fallback_RotationOnly`, qRotation is
+/// always set from the IMU) — such poses are fully usable for the laser.
+/// Rejecting them froze the pointer while the user kept pointing (2026-12-10
+/// 19:00 session: 10+ s of fallback → laser idle → pointer stuck at its
+/// last position, corner (0,0)). The frozen-pose detector (byte-identical
+/// matrix ≥5 s) remains the guard against truly stale data.
+///
+/// Still rejected: uninitialized/calibrating (orientation not valid yet)
+/// and out-of-range (startup/no-data states).
+fn laser_pose_usable(p: &openvr::TrackedDevicePose) -> bool {
+    p.pose_is_valid() && matches!(trk_short(p), "OK" | "fallback-rotation-only")
+}
+
+/// Best-effort read of the ACTUAL GNOME pointer position via the extension
+/// diagnostics D-Bus service (the same mechanism the e2e/sweep harnesses
+/// use). Feeds the beat's commanded-vs-applied comparison: `got` == `dabs`
+/// means the delivery layer applied our abs coordinate; a persistent
+/// divergence would be evidence that something below the daemon clamps the
+/// pointer (measured, not guessed). The physical mouse SHARES the pointer:
+/// if the user moved it, `got` reflects the mouse. 2 s timeout; None on any
+/// failure.
+fn probe_pointer() -> Option<(f64, f64)> {
+    let out = std::process::Command::new("timeout")
+        .args([
+            "2", "gdbus", "call", "--session",
+            "--dest", "io.github.gnomevrbridge.Shell",
+            "--object-path", "/io/github/gnomevrbridge/Shell",
+            "--method", "io.github.gnomevrbridge.ShellDiagnostics.GetPointerPosition",
+        ])
+        .output()
+        .ok()?;
+    let s = String::from_utf8_lossy(&out.stdout);
+    // extract the numeric tokens from "(x, y)" — no regex dependency
+    let mut nums = Vec::new();
+    let mut cur = String::new();
+    let mut seen_digit = false;
+    for ch in s.chars() {
+        if ch.is_ascii_digit() || ch == '.' || (ch == '-' && cur.is_empty()) {
+            cur.push(ch);
+            seen_digit |= ch.is_ascii_digit();
+        } else if !cur.is_empty() {
+            if seen_digit {
+                if let Ok(v) = cur.parse::<f64>() {
+                    nums.push(v);
+                }
+            }
+            cur.clear();
+            seen_digit = false;
+        }
+    }
+    if !cur.is_empty() && seen_digit {
+        if let Ok(v) = cur.parse::<f64>() {
+            nums.push(v);
+        }
+    }
+    if nums.len() >= 2 {
+        Some((nums[0], nums[1]))
+    } else {
+        None
+    }
+}
+
 /// Short name for a pose's tracking result. The openvr crate's
 /// `tracking_result()` panics on unrecognized values, so read the raw
 /// discriminant (openvr.h ETrackingResult: 1=Uninitialized, 100/101=
@@ -670,8 +738,9 @@ pub fn run_forward() {
             Some(p) => format!("valid={} trk={}", p.pose_is_valid(), trk_short(p)),
             None => "n/a".into(),
         };
-        flog!("[forward] preflight: HMD {hmd} | L {} | R {} — trk must be OK; \
-                  if not, press the PS button on the Sense controller(s) and wear the headset",
+        flog!("[forward] preflight: HMD {hmd} | L {} | R {} — laser needs trk OK \
+                  or fallback-rotation-only (live orientation); if neither, press \
+                  the PS button on the Sense controller(s) and wear the headset",
                  rep(left), rep(right));
     }
     let mut fwd = Forwarder::new(cfg);
@@ -714,6 +783,20 @@ pub fn run_forward() {
     let mut cnt_sent = 0u64;
     let mut daemon_mov = 0u64;
     let mut daemon_mov_init = false;
+
+    // Pointer-probe thread: the beat's commanded-vs-applied readback runs
+    // off the input loop — the loop never waits on the subprocess/D-Bus
+    // (a hung probe delays the readback, never the input).
+    let (probe_req_tx, probe_req_rx) = std::sync::mpsc::channel::<()>();
+    let (probe_res_tx, probe_res_rx) = std::sync::mpsc::channel::<Option<(f64, f64)>>();
+    std::thread::spawn(move || {
+        while probe_req_rx.recv().is_ok() {
+            let r = probe_pointer();
+            if probe_res_tx.send(r).is_err() {
+                break;
+            }
+        }
+    });
     // frozen-action-value detection
     let mut last_sample: Option<actions::ActionSample> = None;
     let mut stuck_since: Option<Instant> = None;
@@ -792,11 +875,11 @@ pub fn run_forward() {
             let ctl_pose = right.and_then(|ri| poses.get(ri.0 as usize));
             trk_h = hmd_pose.map(trk_short).unwrap_or("n/a");
             trk_r = ctl_pose.map(trk_short).unwrap_or("n/a");
-            // usable = valid pose AND tracking result OK — a pose reported
-            // by a device that is not tracking OK is stale; don't map it
-            let ctl_ok = ctl_pose
-                .map(|p| p.pose_is_valid() && trk_short(p) == "OK")
-                .unwrap_or(false);
+            // usable = valid pose AND orientation-bearing tracking result:
+            // OK, or fallback-rotation-only (see laser_pose_usable — the
+            // direction-only mapping never uses the position, and the
+            // driver's fallback keeps a live IMU orientation)
+            let ctl_ok = ctl_pose.map(laser_pose_usable).unwrap_or(false);
             if let Some(cp) = ctl_pose.filter(|_| ctl_ok) {
                 ctl_bad_since = None;
                 let cm = cp.device_to_absolute_tracking();
@@ -951,6 +1034,19 @@ pub fn run_forward() {
         // 2) map this frame and send (buffering state-critical commands
         //    while the session is paused)
         for c in fwd.step_with_laser(ls.as_ref(), rs.as_ref(), now, dt, laser_hit) {
+            // Click-edge observability (2026-12-10 19:00 session: the user
+            // pressed the click button; the 5 s beats could not show whether
+            // the press reached the forwarder, or where the pointer was at
+            // that instant). Log every button edge with the current laser
+            // hit — the journal then proves click delivery + position.
+            if c.starts_with("button") || c.starts_with("click") {
+                flog!(
+                    "[forward] CLICK EDGE: '{c}' at laser={}",
+                    laser_hit
+                        .map(|(x, y)| format!("({x:.0},{y:.0})"))
+                        .unwrap_or_else(|| "invalid".into())
+                );
+            }
             // state-critical: a dropped click loses input; a dropped key
             // down/up or button down/up can STICK state in Mutter
             let critical = c.starts_with("click") || c.starts_with("key")
@@ -1035,6 +1131,19 @@ pub fn run_forward() {
                     }
                 }
             }
+            // commanded-vs-applied readback: take the previous probe's
+            // result (non-blocking), then request the next one. got==dabs
+            // proves the delivery layer applied our abs; a persistent
+            // divergence is measured evidence of a clamping layer below the
+            // daemon. (Physical mouse shares the pointer — if the user
+            // moved it, got reflects the mouse.)
+            let got = probe_res_rx
+                .try_recv()
+                .ok()
+                .flatten()
+                .map(|(x, y)| format!("({x:.0},{y:.0})"))
+                .unwrap_or_else(|| "?".into());
+            let _ = probe_req_tx.send(());
             let laser_desc = if !laser_wanted {
                 "off".to_string()
             } else if !laser_active {
@@ -1050,23 +1159,23 @@ pub fn run_forward() {
                     "[forward] {:>4}s cmds={ncmd} src=actions \
                      trig=({:.2},{:.2}) ptr=({:.2},{:.2}) scr=({:.2},{:.2}) \
                      click={}/{} pending={} suppressed={} evd={} laser={} \
-                     trk=R:{} H:{} mov=hit:{}/step:{}/ser:{}/sent:{} dmov:{} dabs:{}",
+                     trk=R:{} H:{} mov=hit:{}/step:{}/ser:{}/sent:{} dmov:{} dabs:{} got:{}",
                     last_beat.elapsed().as_secs(), s.trigger_r, s.trigger_l,
                     s.pointer.x, s.pointer.y, s.scroll.x, s.scroll.y,
                     s.click_r, s.click_l, pending.len(), suppressed, ev_lim.dropped,
                     laser_desc, trk_r, trk_h,
                     laser_ptr.hits, laser_ptr.step_calls, cnt_ser, cnt_sent,
-                    dmov, dabs),
+                    dmov, dabs, got),
                 None => {
                     let lp = ls.map(|s| s.packet_num).unwrap_or(0);
                     let rp = rs.map(|s| s.packet_num).unwrap_or(0);
                     flog!("[forward] {:>4}s cmds={ncmd} packets L={lp} R={rp} \
                               pending={} suppressed={} evd={} laser={} trk=R:{} H:{} \
-                              mov=hit:{}/step:{}/ser:{}/sent:{} dmov:{} dabs:{}",
+                              mov=hit:{}/step:{}/ser:{}/sent:{} dmov:{} dabs:{} got:{}",
                              last_beat.elapsed().as_secs(), pending.len(), suppressed,
                              ev_lim.dropped, laser_desc, trk_r, trk_h,
                              laser_ptr.hits, laser_ptr.step_calls, cnt_ser, cnt_sent,
-                             dmov, dabs);
+                             dmov, dabs, got);
                 }
             }
             last_beat = Instant::now();
@@ -1185,6 +1294,29 @@ pub fn run_sim() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The laser's pose-usage gate (2026-12-10 19:00 session fix): the
+    /// direction-only mapping needs orientation only, so the driver's
+    /// fallback-rotation-only poses (live IMU orientation, no position)
+    /// are usable — rejecting them froze the pointer while the user kept
+    /// pointing. Calibrating/uninitialized/out-of-range/invalid stay out.
+    #[test]
+    fn laser_pose_usability_gate() {
+        let mk = |valid: bool, trk: u32| {
+            let mut p: openvr_sys::TrackedDevicePose_t = unsafe { std::mem::zeroed() };
+            p.eTrackingResult = trk;
+            p.bPoseIsValid = valid;
+            p.bDeviceIsConnected = true;
+            openvr::TrackedDevicePose(p)
+        };
+        assert!(laser_pose_usable(&mk(true, 200)), "Running_OK");
+        assert!(laser_pose_usable(&mk(true, 300)), "fallback-rotation-only");
+        assert!(!laser_pose_usable(&mk(true, 1)), "uninitialized");
+        assert!(!laser_pose_usable(&mk(true, 100)), "calibrating");
+        assert!(!laser_pose_usable(&mk(true, 101)), "calibrating-out-of-range");
+        assert!(!laser_pose_usable(&mk(true, 201)), "out-of-range");
+        assert!(!laser_pose_usable(&mk(false, 200)), "invalid pose");
+    }
 
     fn parse_rel(cmd: &str) -> (f32, f32) {
         let mut it = cmd.split_whitespace();
