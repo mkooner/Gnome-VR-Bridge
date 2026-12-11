@@ -734,24 +734,6 @@ fn xsect_uv(
     }
 }
 
-/// The right controller's laser ray in Standing space: (origin, aim direction),
-/// f32 (the pose matrix + HmdVector3_t native type). Same construction the 2 s
-/// geometry probe uses (aim_forward = the PSVR2 root forward tilted to the true
-/// aim axis).
-fn controller_ray(
-    sys: &openvr::System,
-    right: Option<TrackedDeviceIndex>,
-) -> Option<((f32, f32, f32), (f32, f32, f32))> {
-    let poses = sys.device_to_absolute_tracking_pose(TrackingUniverseOrigin::Standing, 0.0);
-    let p = right.and_then(|ri| poses.get(ri.0 as usize))?;
-    if !p.pose_is_valid() {
-        return None;
-    }
-    let cm = p.device_to_absolute_tracking();
-    let (dx, dy, dz) = laser::aim_forward(cm);
-    Some(((cm[0][3], cm[1][3], cm[2][3]), (dx, dy, dz)))
-}
-
 /// Apply the live dial-in offset and re-clamp to the screen.
 ///
 /// The laser's own clamp (laser.rs `raw_hit`) runs BEFORE the offset is added,
@@ -764,6 +746,43 @@ fn controller_ray(
 /// "the mouse is never restricted by our movements, only the monitor stops it".
 fn offset_clamp(x: f64, y: f64, ox: f64, oy: f64, w: f64, h: f64) -> (f64, f64) {
     ((x + ox).clamp(0.0, w - 1.0), (y + oy).clamp(0.0, h - 1.0))
+}
+
+/// Is this raw `eTrackingResult` reliable enough for the XSECT ray origin?
+///
+/// The XSECT probe builds a ray from the controller's ABSOLUTE position, which
+/// is only accurate when tracking is Running_OK (200). In fallback-rotation-
+/// only (300), out-of-range (201), calibrating (100/101) or uninitialized (1)
+/// the position is estimated/stale, the ray misses the desktop and the UVs are
+/// garbage. The cone mapping tolerates this (it is direction-only, and rotation
+/// stays live in fallback); XSECT does NOT — so calibration must gate on it.
+/// 2026-12-11: calibrations captured during fallback/out-of-range tracking
+/// logged "no intersection" / wildly swinging UVs and every fit was rejected,
+/// even though the user had the laser splat perfectly on the arrow.
+fn tracking_reliable_for_xsect(raw: isize) -> bool {
+    raw == 200 // ETrackingResult_Running_OK
+}
+
+/// Right-controller aim ray for CALIBRATION, plus whether its pose is reliable
+/// and the tracking-state name. Mirrors `controller_ray` but also reports the
+/// tracking result so the caller can refuse garbage samples (see
+/// `tracking_reliable_for_xsect`). Returns (ray, trusted, tracking-name).
+fn controller_ray_for_calib(
+    sys: &openvr::System,
+    right: Option<TrackedDeviceIndex>,
+) -> (Option<((f32, f32, f32), (f32, f32, f32))>, bool, &'static str) {
+    let poses = sys.device_to_absolute_tracking_pose(TrackingUniverseOrigin::Standing, 0.0);
+    let Some(p) = right.and_then(|ri| poses.get(ri.0 as usize)) else {
+        return (None, false, "no-pose");
+    };
+    let trk = trk_short(p);
+    if !p.pose_is_valid() {
+        return (None, false, trk);
+    }
+    let trusted = tracking_reliable_for_xsect(p.0.eTrackingResult as isize);
+    let cm = p.device_to_absolute_tracking();
+    let (dx, dy, dz) = laser::aim_forward(cm);
+    (Some(((cm[0][3], cm[1][3], cm[2][3]), (dx, dy, dz))), trusted, trk)
 }
 
 // ---------------------------------------------------------------- live mode
@@ -1106,6 +1125,15 @@ pub fn run_forward() {
     }
     let mut desktop_handle: Option<u64> = calib.as_ref().map(|c| c.desktop_handle);
     let mut calib_runner: Option<calibration::CalibRunner> = None;
+    // Calibration tracking-quality accounting: how many sampled frames had a
+    // reliable (OK-tracked) right-controller pose. A low trusted fraction means
+    // the XSECT data was garbage (the ray origin was estimated/stale), which is
+    // why the fit was rejected — surfaced in CALIB-DIAG and the failure message.
+    let mut calib_trusted_frames = 0u32;
+    let mut calib_total_frames = 0u32;
+    let mut last_calib_status = Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(Instant::now);
     if let Some(c) = calib.as_ref() {
         flog!("[forward] calibration loaded: handle={} sx={:.1} sy={:.1} tx={:.1} ty={:.1} \
               (screen {:.0}x{:.0}) — XSECT will drive the pointer when it hits",
@@ -1129,6 +1157,11 @@ pub fn run_forward() {
                         let anchors = calibration::default_anchors(sw, sh);
                         calib_runner = Some(calibration::CalibRunner::new(
                             anchors, (sw, sh), calibration::CalibCfg::default()));
+                        calib_trusted_frames = 0;
+                        calib_total_frames = 0;
+                        last_calib_status = Instant::now()
+                            .checked_sub(Duration::from_secs(1))
+                            .unwrap_or_else(Instant::now);
                         flog!("[forward] CALIB-START: park the GNOME arrow, aim the VR \
                                laser onto it, hold still. Anchor 1 → ({:.0},{:.0}), \
                                then anchor 2 → ({:.0},{:.0})",
@@ -1282,14 +1315,40 @@ pub fn run_forward() {
         // laser driving is paused (laser_hit stays None → no abs from the
         // cone); the park `abs` is sent directly.
         if calib_runner.is_some() {
-            let ray = controller_ray(&sys, right);
+            // The XSECT ray origin is the controller's ABSOLUTE position, which
+            // is only reliable when tracking is Running_OK. In fallback-rotation-
+            // only / out-of-range the position is estimated → the ray misses the
+            // desktop → garbage UVs → the fit is rejected (2026-12-11), even
+            // though the user had the splat perfectly on the arrow. So: sample
+            // ONLY from a reliable pose, and surface the tracking state live so
+            // the user knows why an anchor is not acquiring.
+            let (ray, trusted, trk) = controller_ray_for_calib(&sys, right);
             let hits: Vec<(u64, (f64, f64))> = match (overlay_table, ray.as_ref()) {
-                (Some(table), Some(ray)) => overlay_handles
+                (Some(table), Some(ray)) if trusted => overlay_handles
                     .iter()
                     .filter_map(|&h| xsect_uv(table, h, ray).map(|uv| (h, uv)))
                     .collect(),
                 _ => Vec::new(),
             };
+            calib_total_frames += 1;
+            if trusted {
+                calib_trusted_frames += 1;
+            }
+            // Live tracking feedback (throttled ~700 ms): the app polls
+            // calibration-status.json, so an untracked anchor must SAY so instead
+            // of silently collecting nothing and failing later with "hold steadier".
+            if now.duration_since(last_calib_status) >= Duration::from_millis(700) {
+                last_calib_status = now;
+                let phase = calib_runner.as_ref().map(|r| r.phase()).unwrap_or(0);
+                let detail = if trusted {
+                    format!("Anchor {}: hold the laser on the GNOME arrow — tracking OK",
+                            phase + 1)
+                } else {
+                    format!("Anchor {}: tracking {trk} — hold the controller IN the play \
+                             space (in view), then on the arrow", phase + 1)
+                };
+                write_calib_status("sampling", &detail);
+            }
             let step = {
                 let runner = calib_runner.as_mut().unwrap();
                 runner.feed(&hits, now)
@@ -1306,13 +1365,19 @@ pub fn run_forward() {
                 }
                 calibration::CalibStep::Sampling => {}
                 calibration::CalibStep::Complete(result) => {
-                    // Capture the anchor diagnostics BEFORE dropping the runner:
-                    // the calibration's own XSECT hits are logged nowhere else,
-                    // and without these a "no plausible fit" cannot be traced to
-                    // the UV data that produced it (2026-12-11).
+                    // Capture the anchor diagnostics + tracking quality BEFORE
+                    // dropping the runner: the calibration's own XSECT hits are
+                    // logged nowhere else, and without these neither a "no plausible
+                    // fit" nor a success can be traced to the UV data + tracking
+                    // state that produced it (2026-12-11).
                     let diag = calib_runner.as_ref()
                         .map(|r| r.diagnostics())
                         .unwrap_or_default();
+                    let trk_pct = if calib_total_frames > 0 {
+                        100 * calib_trusted_frames / calib_total_frames
+                    } else {
+                        0
+                    };
                     calib_runner = None;
                     match result {
                         Some((handle, affine)) => {
@@ -1323,7 +1388,9 @@ pub fn run_forward() {
                                   sx={:.1} sy={:.1} tx={:.1} ty={:.1} — XSECT now drives \
                                   the pointer (cone mapping = fallback)",
                                   affine.sx, affine.sy, affine.tx, affine.ty);
-                            flog!("[forward] CALIB-DIAG: {diag}");
+                            flog!("[forward] CALIB-DIAG: {diag} | trusted-pose \
+                                  {}/{} frames ({}%)",
+                                  calib_trusted_frames, calib_total_frames, trk_pct);
                             save_calibration(&stored);
                             calib = Some(stored);
                             desktop_handle = Some(handle);
@@ -1331,11 +1398,25 @@ pub fn run_forward() {
                                 &format!("desktop handle {handle} — cursors aligned"));
                         }
                         None => {
-                            flog!("[forward] CALIB-FAILED: no plausible desktop-overlay \
-                                  fit — hold the laser steadier on the arrow and retry");
-                            flog!("[forward] CALIB-DIAG: {diag}");
-                            write_calib_status("failed",
-                                "no plausible fit — retry, holding steadier");
+                            // A low trusted-pose fraction means the cause was
+                            // TRACKING (the ray origin was garbage), not the user's
+                            // aim — say so instead of the misleading "hold steadier".
+                            let (msg, status) = if trk_pct < 50 {
+                                ( format!("no plausible fit — tracking was unreliable \
+                                          ({}% of frames OK); hold the controller IN the \
+                                          play space and retry", trk_pct),
+                                  format!("tracking unreliable ({}% OK) — hold the \
+                                          controller in the play space and retry", trk_pct) )
+                            } else {
+                                ( "no plausible fit — hold the laser steadier on the \
+                                  arrow and retry".to_string(),
+                                  "no plausible fit — retry, holding steadier".to_string() )
+                            };
+                            flog!("[forward] CALIB-FAILED: {msg}");
+                            flog!("[forward] CALIB-DIAG: {diag} | trusted-pose \
+                                  {}/{} frames ({}%)",
+                                  calib_trusted_frames, calib_total_frames, trk_pct);
+                            write_calib_status("failed", &status);
                         }
                     }
                 }
@@ -1998,6 +2079,21 @@ mod tests {
         assert_eq!(offset_clamp(3071.0, 1727.0, 0.0, 0.0, w, h), (3071.0, 1727.0));
         assert_eq!(offset_clamp(3000.0, 1700.0, 100.0, 100.0, w, h),
                    (3071.0, 1727.0), "clamps to W-1/H-1, never W/H");
+    }
+
+    /// The XSECT ray origin needs an accurate controller position, only
+    /// guaranteed when tracking is Running_OK (200). fallback (300) /
+    /// out-of-range (201) / calibrating / uninitialized all carry estimated or
+    /// stale positions → the ray misses the desktop → garbage UVs (the
+    /// 2026-12-11 calibration failures). Only 200 may feed the calibration.
+    #[test]
+    fn tracking_reliable_gate() {
+        assert!(tracking_reliable_for_xsect(200), "Running_OK is reliable");
+        assert!(!tracking_reliable_for_xsect(300), "fallback-rotation-only is not");
+        assert!(!tracking_reliable_for_xsect(201), "out-of-range is not");
+        assert!(!tracking_reliable_for_xsect(100), "calibrating is not");
+        assert!(!tracking_reliable_for_xsect(101), "calibrating-out-of-range is not");
+        assert!(!tracking_reliable_for_xsect(1), "uninitialized is not");
     }
 
     /// The study noise filter must drop frame-rate noise + reserved events
