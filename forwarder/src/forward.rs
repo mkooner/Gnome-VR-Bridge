@@ -833,6 +833,16 @@ pub fn run_forward() {
     let mut overlay_handles: Vec<u64> = Vec::new();
     let mut overlay_probe_at = Instant::now();
     let mut overlay_iface_warned = false;
+    // The cross-app geometry probe is OPT-IN (VR_OVERLAY_PROBE=1) and OFF by
+    // default: on 2026-12-10 it SIGSEGV-looped the forwarder (~4 s = 2nd probe
+    // cycle, wild jump + zeroed return slot = stack corruption). Root cause:
+    // get_transform_absolute hands the runtime output pointers, one of which is
+    // the crate's plain no-repr TrackingUniverseOrigin enum while the runtime
+    // writes a C int through it. It was also moot — every query answered
+    // transform=ERR WrongTransformType (60/60), so the desktop view does NOT
+    // use an absolute transform and this route cannot yield the plane anyway.
+    // Kept behind the flag for a future, buffer-safe retry.
+    let overlay_probe_on = std::env::var_os("VR_OVERLAY_PROBE").is_some();
     // Raw event pump: the openvr crate's typed events DROP the payload of
     // VREvent_OverlayCreated (539) — the very event that announces each
     // overlay's handle when it is created (the desktop view included). The
@@ -1055,7 +1065,8 @@ pub fn run_forward() {
         // is computable (ray ∩ plane) with no calibration; if ERR, the
         // cross-app route is closed and the calibrated-intersection fallback
         // is the path. The journal is the answer either way.
-        if !overlay_handles.is_empty()
+        if overlay_probe_on
+            && !overlay_handles.is_empty()
             && overlay_probe_at.elapsed() >= Duration::from_secs(2)
         {
             overlay_probe_at = Instant::now();
