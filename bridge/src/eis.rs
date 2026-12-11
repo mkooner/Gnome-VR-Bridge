@@ -404,9 +404,15 @@ impl EisSession {
                 let has_abs = caps & EI_DEVICE_CAP_POINTER_ABSOLUTE != 0;
                 let has_ptr = caps & EI_DEVICE_CAP_POINTER != 0;
                 let has_kb = caps & EI_DEVICE_CAP_KEYBOARD != 0;
-                self.log(&format!(
+                // INFO (not debug): the caps= list is the ground truth for
+                // click-permission diagnosis (which device Mutter let us
+                // click through). Device adds are rare and critical — same
+                // reasoning as the DEVICE_RESUMED log below.
+                let caps_line = format!(
                     "device added '{name}' caps={} abs={has_abs} ptr={has_ptr} kb={has_kb}",
-                    fmt_caps(caps)));
+                    fmt_caps(caps));
+                eprintln!("[bridge][eis] {caps_line}");
+                self.log(&caps_line);
                 if has_abs && self.pointer_abs.is_none() {
                     self.pointer_abs = Some(Device { ptr: d, ready: false, name: name.clone(), caps });
                 } else if has_ptr && self.pointer.is_none() {
