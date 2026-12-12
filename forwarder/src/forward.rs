@@ -765,6 +765,48 @@ fn dominant_overlay_min(hits: &std::collections::HashMap<u64, u32>, min: u32) ->
         .map(|(&h, _)| h)
 }
 
+// ---- desktop publish policy (bug 2, 2026-12-11) ----
+// Being the most-hit overlay is NOT sufficient to be the desktop view. The
+// 16:29 session resolved a surface 3.1-4.9 m away (it appeared seconds after
+// a trigger click — a menu/dashboard overlay) and drove the cursor from its
+// UVs while the real desktop (0.7-1.1 m in every session) was also hit. And
+// session 1 published a handle on 5 hits, then silently switched 5.5 min
+// later. The policy below adds the two missing guards: a distance band (the
+// desktop view is a ~1 m surface in front of the user) and a switch margin
+// (a menu panel cannot steal an established desktop), with a staleness escape
+// (overlay recreated mid-session).
+/// The desktop view measured 0.7-1.1 m from the controller in every session;
+/// a candidate whose MEAN hit distance falls outside this band is not the
+/// desktop (the 16:29 wrong surface was 3.1-4.9 m).
+const DESKTOP_DIST_MIN: f64 = 0.5;
+const DESKTOP_DIST_MAX: f64 = 2.5;
+/// A challenger must out-hit an established (fresh) desktop by this factor to
+/// take over — cumulative counts, so a menu accumulating a few dozen hits
+/// cannot displace a desktop with hundreds.
+const SWITCH_MARGIN: u32 = 3;
+/// An incumbent with no hit for this long is considered gone (overlay
+/// recreated/destroyed); a fresh candidate then takes over at the floor.
+const INCUMBENT_STALE: Duration = Duration::from_secs(10);
+
+/// Should candidate `cand` become (or replace) the desktop handle?
+///
+/// `cand_hits`/`cand_dist` are the candidate's cumulative hit count and mean
+/// hit distance; `inc_hits` the incumbent's count (0 when there is none);
+/// `inc_stale` whether the incumbent has gone quiet (> [`INCUMBENT_STALE`]).
+fn desktop_publish_ok(cand_hits: u32, cand_dist: f64, inc_hits: u32, inc_stale: bool) -> bool {
+    if cand_hits < MIN_DESKTOP_HITS {
+        return false; // not enough evidence yet (also blocks 1-hit flips)
+    }
+    if !(DESKTOP_DIST_MIN..=DESKTOP_DIST_MAX).contains(&cand_dist) {
+        return false; // wrong kind of surface (too far / behind the user)
+    }
+    if inc_hits == 0 || inc_stale {
+        true // no incumbent, or it is gone: take over at the floor
+    } else {
+        cand_hits >= inc_hits.saturating_mul(SWITCH_MARGIN)
+    }
+}
+
 /// Apply the live dial-in offset and re-clamp to the screen.
 ///
 /// The laser's own clamp (laser.rs `raw_hit`) runs BEFORE the offset is added,
@@ -1027,9 +1069,6 @@ pub fn run_forward() {
     let mut ctl_bad_since: Option<Instant> = None;
     let mut warned_ctl_unusable = false;
     let mut last_role_check = Instant::now();
-    let mut prev_ctl_mat: Option<[[f32; 4]; 3]> = None;
-    let mut frozen_since: Option<Instant> = None;
-    let mut warned_frozen = false;
     let mut trk_r: &'static str = "n/a";
     let mut trk_h: &'static str = "n/a";
     let mut ev_lim = EvLimiter::new();
@@ -1203,6 +1242,21 @@ pub fn run_forward() {
     // desktop, so the pointer path probed a dead handle and stayed idle).
     let mut overlay_hits: std::collections::HashMap<u64, u32> =
         std::collections::HashMap::new();
+    // Per-overlay sum of hit distances (mean = dsum/hits) and the instant of
+    // the most recent hit. The mean distance is the plausibility check for the
+    // desktop band (bug 2: the 16:29 session resolved a 3-5 m surface that
+    // appeared after a trigger click and drove the cursor from its UVs while
+    // the real desktop — 0.7-1.1 m in EVERY session — was also being hit);
+    // the last-hit time is the incumbent-staleness check (an overlay that
+    // stopped being hit = recreated/destroyed, so a fresh candidate may take
+    // over without the 3x margin).
+    let mut overlay_dsum: std::collections::HashMap<u64, f64> =
+        std::collections::HashMap::new();
+    let mut overlay_last_hit: std::collections::HashMap<u64, Instant> =
+        std::collections::HashMap::new();
+    // band-blocked candidates are logged once each (not every 2 s probe)
+    let mut dist_blocked_logged: std::collections::HashSet<u64> =
+        std::collections::HashSet::new();
     let mut calib_runner: Option<calibration::CalibRunner> = None;
     // Calibration tracking-quality accounting: how many sampled frames had a
     // reliable (OK-tracked) right-controller pose. A low trusted fraction means
@@ -1386,6 +1440,12 @@ pub fn run_forward() {
         // old same-frame requirement discarded valid controller input on
         // every one of the 163 study samples in the 2026-12-10 sessions).
         let mut laser_hit: Option<(f64, f64)> = None;
+        // POINTING state for THIS frame (bug-1 gate, see the step_with_laser
+        // call): true only while the laser's ray intersects the desktop view.
+        // Reset every frame — a frame without a usable laser branch is
+        // NOT-pointing, so the stick stays suppressed (safe default: the
+        // physical mouse is never contested by a stray stick).
+        let mut pointing_now = false;
 
         // ---- calibration phase (interactive two-anchor) ----
         // While active, the GNOME arrow is parked at each anchor in turn and
@@ -1531,26 +1591,15 @@ pub fn run_forward() {
             if let Some(cp) = ctl_pose.filter(|_| ctl_ok) {
                 ctl_bad_since = None;
                 let cm = cp.device_to_absolute_tracking();
-                // frozen-pose detection: byte-identical controller matrix
-                // for >5 s means the device slot being read is not
-                // delivering live data — hold output idle and say so
-                // (silently mapping a dead input is worse than idling)
-                if prev_ctl_mat == Some(*cm) {
-                    if frozen_since.is_none() {
-                        frozen_since = Some(now);
-                    }
-                    if !warned_frozen
-                        && frozen_since.map(|t| now.duration_since(t) >= Duration::from_secs(5)) == Some(true)
-                    {
-                        flog!("[forward] WARNING: right-controller pose byte-identical for \
-                               5 s — the device slot being read is not delivering live data; \
-                               laser output is held idle");
-                        warned_frozen = true;
-                    }
-                } else {
-                    frozen_since = None;
-                }
-                prev_ctl_mat = Some(*cm);
+                // (2026-12-11: the old byte-identical "frozen pose" detector
+                // lived here. It was log-only despite claiming to hold output
+                // idle, and its premise is unsound — measured from the study
+                // logs, a HELD controller's pose reads 0.0 mm delta for >=5%
+                // of samples (OpenVR holds/interpolates a steady hand), so
+                // pose-freeze cannot tell held from put down. Put-down is
+                // handled by the POINTING GATE below + the stick/scroll gate
+                // at the step_with_laser call, which use the reliable signal:
+                // is the ray on the virtual screen.)
                 // POINTING GATE + LIVE DESKTOP (2026-12-11): the laser counts as
                 // "pointing" ONLY while its ray intersects the desktop view — the
                 // virtual screen. A hit IS the pointer's destination, mapped by
@@ -1606,7 +1655,10 @@ pub fn run_forward() {
                 // all. EVERY re-assert path below (offset-change re-emit,
                 // drift servo) is gated on this — a released laser must never
                 // move the pointer, or the physical mouse is contested.
-                let pointing = xsect_raw.is_some();
+                // Hoisted to `pointing_now` (per-frame) so the stick/scroll
+                // gate at the step_with_laser call sees it too (bug 1).
+                pointing_now = xsect_raw.is_some();
+                let pointing = pointing_now;
                 // Offset dial-in changed → force an immediate re-emit so the
                 // arrow responds in real time. Without this the deadband would
                 // suppress the `abs` while the hand is still and the offset
@@ -1708,8 +1760,6 @@ pub fn run_forward() {
                 }
             } else {
                 laser_ptr.invalid_streak += 1;
-                prev_ctl_mat = None;
-                frozen_since = None;
                 if ctl_bad_since.is_none() {
                     ctl_bad_since = Some(now);
                 }
@@ -1825,6 +1875,8 @@ pub fn run_forward() {
                     if hit {
                         hits += 1;
                         *overlay_hits.entry(h).or_insert(0) += 1;
+                        *overlay_dsum.entry(h).or_insert(0.0) += results.fDistance as f64;
+                        overlay_last_hit.insert(h, now);
                         flog!("[forward] XSECT: handle={h} \
                                UV=({:.4},{:.4}) dist={:.2}m \
                                point=({:.2},{:.2},{:.2})",
@@ -1839,21 +1891,48 @@ pub fn run_forward() {
                            (aim the controller at the desktop view)",
                           overlay_handles.len());
                 }
-                // LIVE DESKTOP RESOLUTION: the dominant overlay (most XSECT hits —
-                // the desktop view; measured 130 vs 3/1 for UI panels) IS the
-                // virtual screen. Publish it as desktop_handle so the pointer
-                // path drives from the LIVE desktop with the identity map
-                // (screen = UV·(W,H)), replacing any stale handle from a previous
-                // session's calibration file. This is the fix for the idle-laser
-                // bug: the pointer path used to probe a pinned handle that never
-                // matches the live session's desktop.
+                // LIVE DESKTOP RESOLUTION (bug-2 policy): the most-hit overlay
+                // is the desktop CANDIDATE, but being dominant is not enough to
+                // BE the desktop view. Publish only when it is plausibly the
+                // desktop: >= MIN_DESKTOP_HITS hits, mean hit distance inside
+                // the desktop band (0.5-2.5 m; the desktop measured 0.7-1.1 m
+                // in every session — the 16:29 wrong surface was 3.1-4.9 m and
+                // stole the pointer for the rest of the session), and either no
+                // incumbent, a stale incumbent (overlay recreated), or the
+                // candidate out-hits the incumbent by SWITCH_MARGIN (session 1
+                // published on 5 hits then silently switched 5.5 min later; a
+                // menu panel must not steal an established desktop).
                 if let Some(dh) = dominant_overlay(&overlay_hits) {
-                    if desktop_handle != Some(dh) {
-                        flog!("[forward] DESKTOP-RESOLVED: handle={dh} \
-                               ({} hits, dominant overlay) — pointer now drives \
-                               from the LIVE desktop (identity map)",
-                              overlay_hits[&dh]);
-                        desktop_handle = Some(dh);
+                    let cand_hits = overlay_hits[&dh];
+                    let cand_dist = overlay_dsum.get(&dh)
+                        .map(|s| s / cand_hits as f64).unwrap_or(0.0);
+                    let (inc_hits, inc_stale) = match desktop_handle {
+                        Some(inc) => {
+                            let n = overlay_hits.get(&inc).copied().unwrap_or(0);
+                            let stale = overlay_last_hit.get(&inc)
+                                .map(|t| now.duration_since(*t) >= INCUMBENT_STALE)
+                                .unwrap_or(true);
+                            (n, stale)
+                        }
+                        None => (0, false),
+                    };
+                    if desktop_publish_ok(cand_hits, cand_dist, inc_hits, inc_stale) {
+                        if desktop_handle != Some(dh) {
+                            let verb = if inc_hits == 0 { "RESOLVED" } else { "SWITCHED" };
+                            flog!("[forward] DESKTOP-{verb}: handle={dh} \
+                                   ({cand_hits} hits, mean dist {cand_dist:.2} m; \
+                                   incumbent {inc_hits} hits{}) — pointer drives \
+                                   from the LIVE desktop (identity map)",
+                                  if inc_stale && inc_hits > 0 { ", stale" } else { "" });
+                            desktop_handle = Some(dh);
+                        }
+                    } else if cand_dist > DESKTOP_DIST_MAX && dist_blocked_logged.insert(dh) {
+                        flog!("[forward] DESKTOP-BLOCKED: handle={dh} is the dominant \
+                               overlay ({cand_hits} hits) but its mean distance \
+                               ({cand_dist:.2} m) is outside the desktop band \
+                               ({DESKTOP_DIST_MIN}-{DESKTOP_DIST_MAX} m) — that is not \
+                               the desktop view; the pointer stays idle (safe) until \
+                               the real desktop is hit");
                     }
                 }
             }
@@ -1956,7 +2035,61 @@ pub fn run_forward() {
 
         // 2) map this frame and send (buffering state-critical commands
         //    while the session is paused)
-        for c in fwd.step_with_laser(ls.as_ref(), rs.as_ref(), now, dt, laser_hit) {
+        //
+        // BUG-1 GATE (2026-12-11): the stick pointer + scroll used to run
+        // UNCONDITIONALLY whenever the laser produced no hit — so a put-down
+        // controller's drifting stick (or a stick pressed by the controller
+        // resting on a desk) emitted `rel` + `scroll` forever and fought the
+        // physical mouse (the 16:07-16:09 storm: +1743 cmds with the laser
+        // invalid, pointer flung to the screen corners, 80 s of scroll).
+        // Pose-freeze detection was considered and REJECTED: measured from the
+        // study logs, a held controller's pose goes to 0.0 mm delta for >=5%
+        // of samples (OpenVR holds/interpolates a steady hand), so "pose
+        // didn't move" cannot distinguish held from put down. The reliable
+        // signal is the pointing gate itself:
+        //   * laser mode OFF / no screen → stick works exactly as before
+        //     (that is what stick mode IS);
+        //   * laser mode ON, NOT pointing (ray off the virtual screen =
+        //     controller down / headset off / tracking lost) → an IDLE state
+        //     is passed for both hands: the drifting stick emits NOTHING (the
+        //     desktop mouse is uncontested) and any held trigger/key is
+        //     RELEASED by the idle frame's edge logic, never stuck;
+        //   * laser mode ON, pointing → the laser's `abs` owns the pointer;
+        //     the RIGHT stick is replaced by idle (so a deadband frame — still
+        //     hand — cannot let a drifting stick creep the pointer off the
+        //     laser), while the LEFT stick still scrolls (aim + scroll is the
+        //     intended combination).
+        let idle_l = idle();
+        let idle_r = idle();
+        // While POINTING in laser mode the laser's `abs` owns the pointer, so
+        // the right STICK must not creep it on deadband frames (still hand) —
+        // but the right TRIGGER (click) and buttons MUST stay live: the user
+        // has to be able to click while aiming. So zero only the stick axes
+        // (axis[0]) of the right hand, leaving the trigger (axis[1]) + buttons
+        // intact. (axis layout: to_legacy_state packs stick=axis[0],
+        // trigger=axis[1].x, grip-click=button bit 2.)
+        let rs_no_stick = match rs {
+            Some(r) => ControllerState {
+                packet_num: r.packet_num,
+                button_pressed: r.button_pressed,
+                button_touched: r.button_touched,
+                axis: [axis(0.0, 0.0), r.axis[1], r.axis[2], r.axis[3], r.axis[4]],
+            },
+            None => idle(),
+        };
+        let (ls_in, rs_in) = if !laser_active {
+            (ls.as_ref(), rs.as_ref()) // stick mode: fully live (no regression)
+        } else if !pointing_now {
+            // not pointing (put down / tracking lost / ray off screen): BOTH
+            // hands idle — the drifting stick emits NOTHING (desktop mouse
+            // uncontested) and any held trigger/key is RELEASED, never stuck.
+            (Some(&idle_l), Some(&idle_r))
+        } else {
+            // pointing: laser owns the pointer; right stick zeroed (no creep),
+            // trigger/buttons live; left stick still scrolls (aim + scroll).
+            (ls.as_ref(), Some(&rs_no_stick))
+        };
+        for c in fwd.step_with_laser(ls_in, rs_in, now, dt, laser_hit) {
             // Click-edge observability (2026-12-10 19:00 session: the user
             // pressed the click button; the 5 s beats could not show whether
             // the press reached the forwarder, or where the pointer was at
@@ -2273,6 +2406,96 @@ mod tests {
         steady.insert(34359738375u64, 130);
         steady.insert(42949672969u64, 3);
         assert_eq!(dominant_overlay(&steady), Some(34359738375));
+    }
+
+    /// Bug 2 (2026-12-11): being the most-hit overlay is not enough to be the
+    /// desktop. The 16:29 session resolved a 3.1-4.9 m surface (a menu that
+    /// appeared after a trigger click) and drove the cursor from its UVs while
+    /// the real desktop (0.7-1.1 m) was also hit; session 1 published on 5 hits
+    /// then silently switched 5.5 min later. The publish policy adds the
+    /// distance band + switch margin + staleness escape.
+    #[test]
+    fn desktop_publish_policy_blocks_wrong_surfaces_and_steals() {
+        // the 16:29 wrong surface: dominant, but 3.9 m away — outside the band
+        assert!(!desktop_publish_ok(11, 3.86, 0, false),
+                "a 3.9 m surface must not publish even when dominant");
+        // the real desktop (0.9 m), no incumbent -> publishes at the floor
+        assert!(desktop_publish_ok(5, 0.90, 0, false));
+        // below the hit floor -> not enough evidence yet
+        assert!(!desktop_publish_ok(4, 0.90, 0, false));
+        // a menu must not steal an established desktop (44 < 3*130)
+        assert!(!desktop_publish_ok(44, 0.90, 130, false),
+                "a fresh 44-hit menu must not displace a 130-hit desktop");
+        // but a candidate that truly out-hits by the margin can take over
+        assert!(desktop_publish_ok(400, 0.90, 130, false));
+        // stale incumbent (overlay recreated mid-session) -> takeover at floor
+        assert!(desktop_publish_ok(5, 0.90, 130, true),
+                "a stale incumbent must not block a fresh in-band desktop");
+        // a too-close surface (behind/inside the user) is also not the desktop
+        assert!(!desktop_publish_ok(50, 0.10, 0, false));
+    }
+
+    /// Bug 1 (2026-12-11): the put-down gate passes an IDLE state for a
+    /// put-down hand. A held trigger (drag in progress) MUST be released by
+    /// that idle frame — never stuck held — and the put-down hand's drifting
+    /// stick must emit nothing. (The storm: +1743 cmds with the laser invalid,
+    /// pointer flung to the screen corners, 80 s of scroll, from a put-down
+    /// controller whose stick the ungated fallback kept reading.)
+    #[test]
+    fn putdown_idle_releases_held_trigger_and_emits_nothing() {
+        let mut f = Forwarder::new(Config::default());
+        let t0 = Instant::now();
+        let dt = Duration::from_millis(10);
+        // trigger held (drag) + right stick deflected
+        let mut held = idle();
+        held.axis[1].x = 0.8;
+        held.axis[0] = axis(1.0, 0.0);
+        let c1 = f.step(None, Some(&held), t0, dt);
+        assert!(c1.contains(&"button down left".to_string()), "pull presses");
+
+        // hand goes put down -> the live loop passes idle() for this hand:
+        // the held button must be RELEASED (never stuck), the stick silent.
+        let c2 = f.step(None, Some(&idle()), t0 + dt, dt);
+        assert_eq!(c2, vec!["button up left".to_string()],
+                   "put-down idle must release the held trigger, not stick it");
+        let c3 = f.step(None, Some(&idle()), t0 + 2 * dt, dt);
+        assert!(c3.is_empty(), "put-down idle is silent afterwards");
+    }
+
+    /// Bug 1 refinement (2026-12-11): while POINTING in laser mode the gate
+    /// zeroes the right STICK (axis[0]) so it cannot creep the pointer on
+    /// deadband frames, but keeps the trigger (axis[1]) + buttons LIVE — the
+    /// user must still be able to click while aiming. Models exactly what the
+    /// gate passes (stick-zeroed state) and asserts both properties.
+    #[test]
+    fn pointing_zeroes_stick_but_keeps_trigger() {
+        let t0 = Instant::now();
+        let dt = Duration::from_millis(10);
+        // right hand: stick fully deflected (would creep) + trigger pulled (click)
+        let mut rs = idle();
+        rs.axis[0] = axis(1.0, 0.0);
+        rs.axis[1].x = 0.8;
+
+        // the gate's transformation: zero axis[0], keep axis[1] + buttons
+        let rs_no_stick = ControllerState {
+            packet_num: rs.packet_num,
+            button_pressed: rs.button_pressed,
+            button_touched: rs.button_touched,
+            axis: [axis(0.0, 0.0), rs.axis[1], rs.axis[2], rs.axis[3], rs.axis[4]],
+        };
+
+        let mut f = Forwarder::new(Config::default());
+        let cmds = f.step(None, Some(&rs_no_stick), t0, dt);
+        assert!(!cmds.iter().any(|c| c.starts_with("rel ")),
+                "pointing must not let the stick creep the pointer");
+        assert!(cmds.contains(&"button down left".to_string()),
+                "the trigger must still click while pointing");
+
+        // sanity: without the gate the deflected stick DOES creep (the bug)
+        let mut f2 = Forwarder::new(Config::default());
+        let cmds2 = f2.step(None, Some(&rs), t0, dt);
+        assert!(cmds2.iter().any(|c| c.starts_with("rel ")),
+                "without the gate the deflected stick creeps");
     }
 
     /// The laser's pose-usage gate (2026-12-10 19:00 session fix): the
