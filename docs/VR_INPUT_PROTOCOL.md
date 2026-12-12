@@ -51,6 +51,12 @@ Key names: `a`–`z`, `0`–`9`, `enter`/`return`, `space`, `tab`, `esc`,
 `backspace`, `delete`, `home`, `end`, `pageup`, `pagedown`, arrows
 (`up`/`down`/`left`/`right`), `insert`, `f1`–`f12`.
 
+### Session
+
+| Command | Example | Notes |
+|---|---|---|
+| `idle` | `idle` | The VR client declares its input idle (e.g. the forwarder's pointing gate: controllers put down / ray off the virtual screen). The daemon releases the emulation transaction on every virtual device (held keys/buttons are released first, per the libei contract) so the physical mouse/keyboard are **uncontested** — an idle emulating device holding its last absolute position over the shared pointer is what stranded the cursor at the left edge (bug 6, 2026-12-11). **Idempotent**; the next input command from any client automatically re-starts emulation (`EMU_RESUMED`). `vr-forward` sends this on the transition into idle and re-sends it every 5 s while idle holds. A client **disconnect** (crash, SIGKILL, SteamVR exit) releases emulation the same way. |
+
 ### Introspection
 
 | Command | Reply |
@@ -67,10 +73,11 @@ Key names: `a`–`z`, `0`–`9`, `enter`/`return`, `space`, `tab`, `esc`,
   "seat": "mutter default seat",
   "uptime_s": 123,
   "last_error": "",
+  "vr_idle": false,             // true while VR is idle and devices are released
   "devices": {
-    "pointer":     {"name": "virtual pointer", "ready": true},
-    "pointer_abs": {"name": "shared virtual absolute pointer", "ready": true},
-    "keyboard":    {"name": "virtual keyboard", "ready": true}
+    "pointer":     {"name": "virtual pointer", "ready": true, "emulating": true},
+    "pointer_abs": {"name": "shared virtual absolute pointer", "ready": true, "emulating": true},
+    "keyboard":    {"name": "virtual keyboard", "ready": true, "emulating": true}
   },
   "stats": {
     "commands_total": 0, "motions": 0, "clicks": 0, "buttons": 0,
@@ -92,8 +99,14 @@ Notes:
   its age. Relative motions and physical-mouse movement are NOT visible
   here — this is a lower bound, not the live cursor position.
 - When a client disconnects, the daemon injects key-up for every key that
-  client left held (no stuck keys after crashes/Ctrl-C). The journal logs
-  `client left N key(s) held — releasing`.
+  client left held (no stuck keys after crashes/Ctrl-C) AND releases device
+  emulation (`idle` semantics) so the physical mouse never fights a held
+  idle virtual device. The journal logs `client disconnect: N key(s)...`
+  and `EMU_RELEASED device ... (VR idle)`.
+- `emulating` (per device) / `vr_idle`: the emulation-transaction state.
+  `vr_idle: true` means the devices are released (physical input
+  uncontested) and emulation restarts automatically on the next input
+  command. Journal markers: `EMU_RELEASED` / `EMU_RESUMED`.
 
 ## D-Bus service (status & control)
 

@@ -228,6 +228,22 @@ impl SocketServer {
         }
     }
 
+    /// Collect (and clear) every key/button held across ALL clients. Used
+    /// by the `idle` command: libei requires the caller to release held
+    /// buttons/keys BEFORE stop_emulating, and the devices are still
+    /// emulating at that point.
+    pub fn take_held_all(&mut self) -> (Vec<u32>, Vec<u32>) {
+        let mut keys = Vec::new();
+        let mut buttons = Vec::new();
+        for c in self.clients.iter_mut() {
+            keys.extend(std::mem::take(&mut c.held_keys));
+            buttons.extend(std::mem::take(&mut c.held_buttons));
+        }
+        keys.sort_unstable();
+        buttons.sort_unstable();
+        (keys, buttons)
+    }
+
     /// Remove client `idx` and return the keys and buttons it left held, so
     /// the caller can inject the matching up events (R6).
     pub fn remove_client(&mut self, idx: usize) -> (Vec<u32>, Vec<u32>) {

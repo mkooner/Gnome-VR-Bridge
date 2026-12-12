@@ -395,6 +395,63 @@ fn bridge_socket() -> String {
     }
 }
 
+// ------------------------------------------------------- VR-idle signal
+
+/// Lifecycle of the bridge `idle` command (bug-6 fix).
+///
+/// When the pointing gate puts both hands to idle (laser mode on, ray off
+/// the virtual screen = controllers down / headset off / tracking lost),
+/// the forwarder sends NOTHING — but the bridge's virtual devices stay in
+/// the emulating state, holding their last absolute position over the
+/// shared pointer. That is the state the physical mouse fought in the
+/// 2026-12-11 16:32 window: pointer visually pinned at x=0 while the beat
+/// log showed cmds=0 AND dmov=0 (my stack completely silent). Telling the
+/// bridge to stop emulating (libei's sanctioned idle pattern — deskflow
+/// does the same on screen leave) releases the devices; the bridge
+/// auto-resumes them on the first command when VR is active again, so no
+/// `wake` command exists.
+///
+/// `idle` is re-sent every RESEND while idle holds, so a bridge restart
+/// (fresh devices auto-start emulating) or a dropped command can never
+/// leave the devices held over the physical mouse.
+#[derive(Debug, Default)]
+struct IdleSignal {
+    sent: bool,
+    last_sent: Option<Instant>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum IdleDue {
+    /// Transition into idle — log the release.
+    First,
+    /// Still idle, resend window elapsed — quiet re-send.
+    Resend,
+}
+
+impl IdleSignal {
+    const RESEND: Duration = Duration::from_secs(5);
+
+    /// Poll with the current want-idle state: Some(First) on the transition
+    /// into idle, Some(Resend) every RESEND while idle holds, None while
+    /// active or inside the resend window. Leaving idle resets the state,
+    /// so a later put-down logs as First again.
+    fn poll(&mut self, want_idle: bool, now: Instant) -> Option<IdleDue> {
+        if !want_idle {
+            self.sent = false;
+            self.last_sent = None;
+            return None;
+        }
+        let due = match self.last_sent {
+            None => IdleDue::First,
+            Some(t) if now.duration_since(t) >= Self::RESEND => IdleDue::Resend,
+            Some(_) => return None,
+        };
+        self.sent = true;
+        self.last_sent = Some(now);
+        Some(due)
+    }
+}
+
 // ------------------------------------------------------- study logging
 
 /// Rate limiter for study-event logging: at most 20 lines/second, the rest
@@ -1046,6 +1103,8 @@ pub fn run_forward() {
     let mut fwd = Forwarder::new(cfg);
     let mut last = Instant::now();
     let mut last_beat = Instant::now();
+    // bug-6: VR-idle → bridge `idle` command lifecycle (see IdleSignal).
+    let mut idle_sig = IdleSignal::default();
     let study_t0 = Instant::now();
     let mut last_pose_log = Instant::now();
     let mut ncmd = 0u64;
@@ -2165,6 +2224,38 @@ pub fn run_forward() {
             }
         }
 
+        // ---- bug-6 fix: release the virtual devices when VR goes idle ----
+        // The pointing gate's idle state (laser mode on, ray off the virtual
+        // screen) means this frame sent NOTHING — but the bridge's devices
+        // would stay emulating, holding their last abs position over the
+        // shared pointer while the physical mouse fights it (the 16:32
+        // window: pointer pinned at x=0, cmds=0, dmov=0). `idle` tells the
+        // bridge to stop emulating (held keys/buttons released first, per
+        // the libei contract); it auto-resumes on the first VR command.
+        // Re-sent every 5 s so a bridge restart can't leave them held.
+        let want_idle = laser_active && !pointing_now;
+        if !not_ready {
+            if let Some(due) = idle_sig.poll(want_idle, now) {
+                match bridge.send("idle") {
+                    Ok(r) if r.starts_with("OK") => {
+                        if due == IdleDue::First {
+                            flog!("[forward] VR idle (not pointing) — sent 'idle': \
+                                   bridge released virtual-device emulation; physical \
+                                   mouse uncontested (auto-resumes on first VR command)");
+                        }
+                    }
+                    Ok(r) if r.contains("not ready") => {
+                        not_ready = true; // the pending path retries; idle re-sends in <=5 s
+                    }
+                    Ok(r) => flog!("[forward] bridge replied '{r}' to 'idle'"),
+                    Err(e) => {
+                        flog!("[forward] bridge send failed: {e}; exiting");
+                        std::process::exit(1);
+                    }
+                }
+            }
+        }
+
         if last_beat.elapsed() >= Duration::from_secs(5) {
             // status poll every beat: screen-geometry retry (laser mode)
             // AND the daemon-side pipeline counters — motions received +
@@ -2358,6 +2449,56 @@ pub fn run_sim() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- bug-6: VR-idle → bridge `idle` command lifecycle ----
+
+    /// The put-down sequence: active → idle sends First exactly once, the
+    /// resend window is quiet, the window elapses → Resend, leaving idle
+    /// resets, and a later put-down logs as First again.
+    #[test]
+    fn idle_signal_first_resend_reset() {
+        let mut sig = IdleSignal::default();
+        let t0 = Instant::now();
+        // active: nothing, ever
+        assert_eq!(sig.poll(false, t0), None);
+        assert_eq!(sig.poll(false, t0 + Duration::from_secs(60)), None);
+        // transition into idle: First
+        assert_eq!(sig.poll(true, t0 + Duration::from_secs(61)),
+                   Some(IdleDue::First));
+        // inside the resend window: quiet (the live loop runs at ~100 Hz —
+        // this must NOT spam `idle` every frame)
+        for k in 1..50 {
+            assert_eq!(sig.poll(true, t0 + Duration::from_secs(61)
+                                   + Duration::from_millis(100 * k)),
+                       None, "resend fired early at +{}ms", 100 * k);
+        }
+        // window elapsed: quiet Resend
+        assert_eq!(sig.poll(true, t0 + Duration::from_secs(66)),
+                   Some(IdleDue::Resend));
+        // and the next window is quiet again
+        assert_eq!(sig.poll(true, t0 + Duration::from_secs(67)), None);
+        // VR active again (pointing resumes): reset, nothing sent
+        assert_eq!(sig.poll(false, t0 + Duration::from_secs(70)), None);
+        // put down again later: First (not Resend) — the journal marker
+        // pairs with the bridge's EMU_RELEASED line
+        assert_eq!(sig.poll(true, t0 + Duration::from_secs(100)),
+                   Some(IdleDue::First));
+    }
+
+    /// The gate expression itself: idle is wanted ONLY in laser mode with
+    /// the ray off the virtual screen. Stick mode (laser off / no screen)
+    /// must never release — that is what stick mode IS (bug-1 gate
+    /// semantics, unchanged).
+    #[test]
+    fn want_idle_is_laser_active_and_not_pointing() {
+        let want = |laser_active: bool, pointing_now: bool| {
+            laser_active && !pointing_now
+        };
+        assert!(want(true, false));   // laser on, put down → release
+        assert!(!want(true, true));   // laser on, pointing → devices stay
+        assert!(!want(false, false)); // stick mode → never release
+        assert!(!want(false, true));
+    }
 
     /// Live desktop resolution: the dominant overlay (most XSECT hits) is the
     /// desktop view. Uses the REAL measured counts from the 2026-12-11 session

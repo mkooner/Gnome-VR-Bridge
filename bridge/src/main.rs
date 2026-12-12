@@ -92,6 +92,24 @@ fn execute_command(session: &mut EisSession, server: &mut SocketServer,
     match cmd {
         Command::Status => format!("{}\n", add_screen(add_vr_forward(session.status_json(), vrwatch))),
         Command::Ping => "pong\n".into(),
+        Command::Idle => {
+            // VR client declared idle (bug 6: the forwarder's pointing gate
+            // — controllers down / ray off the virtual screen). Release held
+            // keys/buttons FIRST (libei contract: logical state must be up
+            // before stop_emulating; the devices are still emulating here),
+            // then stop the emulation transactions so the idle virtual
+            // devices + their held abs position stop sharing the pointer
+            // with the physical mouse. Idempotent — vr-forward re-sends
+            // `idle` every 5 s while idle holds. Accepted even when not
+            // Ready: recording the intent is what defers emulation on the
+            // next DEVICE_RESUMED.
+            if session.state == SessionState::Ready {
+                let (keys, buttons) = server.take_held_all();
+                release_held(session, keys, buttons, "VR idle");
+            }
+            session.release_emulation();
+            "OK\n".into()
+        }
         other => {
             if session.state != SessionState::Ready {
                 session.stats.dropped_not_ready += 1;
@@ -150,7 +168,7 @@ fn execute_command(session: &mut EisSession, server: &mut SocketServer,
                     let mod_refs: Vec<&str> = mods.iter().map(|s| s.as_str()).collect();
                     session.combo(&mod_refs, &key)
                 }
-                Command::Status | Command::Ping => Ok(()), // handled above
+                Command::Status | Command::Ping | Command::Idle => Ok(()), // handled above
             };
             match r {
                 Ok(()) => "OK\n".into(),
@@ -213,12 +231,14 @@ fn add_screen(mut json: serde_json::Value) -> serde_json::Value {
 }
 
 /// Inject up-events for everything a client left held (R6 cleanup on
-/// disconnect): stuck keys AND stuck buttons.
-fn release_held(session: &mut EisSession, keys: Vec<u32>, buttons: Vec<u32>) {
+/// disconnect, and the `idle` release — libei requires logical state
+/// released before stop_emulating): stuck keys AND stuck buttons.
+fn release_held(session: &mut EisSession, keys: Vec<u32>, buttons: Vec<u32>,
+                why: &str) {
     if keys.is_empty() && buttons.is_empty() {
         return;
     }
-    eprintln!("[bridge] client left {} key(s)/{} button(s) held — releasing (t={}ms)",
+    eprintln!("[bridge] {why}: {} key(s)/{} button(s) held — releasing (t={}ms)",
               keys.len(), buttons.len(), now_ms());
     for code in keys {
         if let Err(e) = session.key(code, false) {
@@ -418,13 +438,19 @@ fn main() {
                 let lines = server.read_client(i);
                 if lines.len() == 1 && lines[0] == DISCONNECTED {
                     let (keys, buttons) = server.remove_client(i);
-                    release_held(&mut session, keys, buttons);
+                    release_held(&mut session, keys, buttons, "client disconnect");
+                    // The VR client is gone (SteamVR exited, crashed, or was
+                    // killed): release the virtual devices too, so the
+                    // physical mouse never fights a held idle device — the
+                    // SIGKILL-proof counterpart of the forwarder's `idle`.
+                    session.release_emulation();
                     continue;
                 }
                 for line in lines {
                     if line == DISCONNECTED {
                         let (keys, buttons) = server.remove_client(i);
-                        release_held(&mut session, keys, buttons);
+                        release_held(&mut session, keys, buttons, "client disconnect");
+                        session.release_emulation();
                         break;
                     }
                     let resp = execute_command(&mut session, &mut server, i, &line, &vrwatch);

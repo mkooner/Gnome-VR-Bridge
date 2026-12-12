@@ -11,6 +11,7 @@
 //   type <text>            type UTF-8 text (keycode mapping)
 //   hold <code|name> <ms>  hold key (max 2000 ms)
 //   combo <mods...> <key>  key combination, e.g. "combo ctrl alt t"
+//   idle                   VR input idle: release device emulation (bug 6)
 //   status                 JSON status line
 //   ping                   → pong
 //
@@ -31,6 +32,11 @@ pub enum Command {
     Type(String),
     Hold(u32, u32),
     Combo(Vec<String>, String),
+    /// VR client declares its input idle (pointing gate: controllers down /
+    /// ray off the virtual screen). The daemon releases emulation on the
+    /// virtual devices so the physical mouse/keyboard are uncontested; the
+    /// next input command auto-resumes emulation. Idempotent.
+    Idle,
     Status,
     Ping,
 }
@@ -105,6 +111,7 @@ pub fn parse_line(line: &str) -> Result<Command, String> {
             let mods: Vec<String> = rest[..rest.len() - 1].iter().map(|s| s.to_string()).collect();
             Ok(Command::Combo(mods, key))
         }
+        "idle" => Ok(Command::Idle),
         "status" => Ok(Command::Status),
         "ping" => Ok(Command::Ping),
         _ => Err(format!("unknown command '{}'", cmd)),

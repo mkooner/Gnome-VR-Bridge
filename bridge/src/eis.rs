@@ -80,6 +80,13 @@ pub struct EisSession {
     emulate_seq: u32,
     session_started: Option<Instant>,
     connecting_since: Option<Instant>,
+    /// VR client declared idle (`idle` command / forwarder disconnect):
+    /// emulation stays released — DEVICE_RESUMED does NOT auto-start, and
+    /// the first input command re-starts it (ensure_emulating clears the
+    /// flag). Persists across EIS reconnects on purpose: the VR client is
+    /// still idle after a reconnect, and freshly resumed devices must not
+    /// re-grab the pointer from the physical mouse.
+    vr_idle: bool,
     /// Last successfully injected absolute pointer position (x, y, when).
     /// Diagnostics: tells a client "where the cursor was last set by us" —
     /// relative motion and physical-mouse movement are invisible here, so
@@ -91,6 +98,12 @@ pub struct EisSession {
 struct Device {
     ptr: *mut EisDevice,
     ready: bool,
+    /// True while WE have an emulation transaction open on this device
+    /// (start_emulating called, no stop_emulating/pause since). libei
+    /// protocol: start_emulating without an intervening stop_emulating is
+    /// a violation, and events through a non-emulating device are dropped —
+    /// so every inject goes through `ensure_emulating` first.
+    emulating: bool,
     name: String,
     /// Bitmask of `EI_DEVICE_CAP_*` capabilities Mutter granted this device
     /// (queried at add time). Mutter decides per-device which capabilities
@@ -100,6 +113,57 @@ struct Device {
     /// the cap — the 2026-12-11 "VR cursor can't click" diagnosis: the
     /// relative pointer often lacks BUTTON while the absolute one has it.
     caps: u32,
+}
+
+/// libei emulation-transaction decision (pure, unit-testable). The three
+/// call sites have DIFFERENT rules — pinning them here keeps the protocol
+/// contract in one place (the kwin-mcp lesson: start_emulating on a device
+/// that isn't resumed makes libei silently drop every later event).
+#[derive(Debug, PartialEq, Eq)]
+pub enum EmuOp {
+    /// Leave the device alone.
+    None,
+    /// Call ei_device_start_emulating (bump the sequence first).
+    Start,
+    /// Call ei_device_stop_emulating.
+    Stop,
+}
+
+/// DEVICE_RESUMED arrived: (re)start emulation UNLESS VR is idle — during
+/// idle the devices must stay released so the physical mouse/keyboard are
+/// uncontested (bug 6). A device that is somehow already emulating must
+/// never get a second start (protocol violation).
+pub fn resume_op(vr_idle: bool, emulating: bool) -> EmuOp {
+    if !vr_idle && !emulating {
+        EmuOp::Start
+    } else {
+        EmuOp::None
+    }
+}
+
+/// `idle` command: stop a device only when it is ready AND emulating. A
+/// paused (not ready) device needs no stop — libei: pausing already ended
+/// the emulation transaction and reset logical state to neutral; sending
+/// stop_emulating for it would be out-of-contract.
+pub fn idle_op(ready: bool, emulating: bool) -> EmuOp {
+    if ready && emulating {
+        EmuOp::Stop
+    } else {
+        EmuOp::None
+    }
+}
+
+/// Before injecting through a device: (re)start only when the device is
+/// ready and currently released. start_emulating after our own
+/// stop_emulating is legal WITHOUT waiting for a new RESUMED (the device
+/// stays resumed — only the compositor pauses, and `ready` gates that
+/// case); this is deskflow's proven enter/leave idle-release pattern.
+pub fn inject_op(ready: bool, emulating: bool) -> EmuOp {
+    if ready && !emulating {
+        EmuOp::Start
+    } else {
+        EmuOp::None
+    }
 }
 
 /// Query every capability Mutter grants a device (one FFI call per cap; the
@@ -203,6 +267,7 @@ impl EisSession {
             emulate_seq: 0,
             session_started: None,
             connecting_since: None,
+            vr_idle: false,
             last_abs: None,
         }
     }
@@ -253,14 +318,19 @@ impl EisSession {
     pub fn teardown(&mut self) {
         unsafe {
             if !self.ei.is_null() {
+                // Stop only what we actually started (an open emulation
+                // transaction); a released/paused device must NOT get a
+                // stop_emulating (out-of-contract). vr_idle deliberately
+                // survives teardown: the VR client is still idle after a
+                // reconnect, and fresh devices must not re-grab the pointer.
                 if let Some(d) = self.pointer.as_ref() {
-                    if d.ready { ei_device_stop_emulating(d.ptr); }
+                    if d.emulating { ei_device_stop_emulating(d.ptr); }
                 }
                 if let Some(d) = self.pointer_abs.as_ref() {
-                    if d.ready { ei_device_stop_emulating(d.ptr); }
+                    if d.emulating { ei_device_stop_emulating(d.ptr); }
                 }
                 if let Some(d) = self.keyboard.as_ref() {
-                    if d.ready { ei_device_stop_emulating(d.ptr); }
+                    if d.emulating { ei_device_stop_emulating(d.ptr); }
                 }
                 ei_disconnect(self.ei);
                 ei_unref(self.ei);
@@ -414,11 +484,11 @@ impl EisSession {
                 eprintln!("[bridge][eis] {caps_line}");
                 self.log(&caps_line);
                 if has_abs && self.pointer_abs.is_none() {
-                    self.pointer_abs = Some(Device { ptr: d, ready: false, name: name.clone(), caps });
+                    self.pointer_abs = Some(Device { ptr: d, ready: false, emulating: false, name: name.clone(), caps });
                 } else if has_ptr && self.pointer.is_none() {
-                    self.pointer = Some(Device { ptr: d, ready: false, name: name.clone(), caps });
+                    self.pointer = Some(Device { ptr: d, ready: false, emulating: false, name: name.clone(), caps });
                 } else if has_kb && self.keyboard.is_none() {
-                    self.keyboard = Some(Device { ptr: d, ready: false, name, caps });
+                    self.keyboard = Some(Device { ptr: d, ready: false, emulating: false, name, caps });
                 }
             }
             EI_EVENT_DEVICE_REMOVED => {
@@ -430,17 +500,34 @@ impl EisSession {
                 if d.is_null() {
                     return Ok(());
                 }
-                self.emulate_seq = self.emulate_seq.wrapping_add(1);
-                ei_device_start_emulating(d, self.emulate_seq);
-                if let Some(dev) = self.find_device_mut(d) {
-                    dev.ready = true;
-                }
                 let name = c_str_to_string(ei_device_get_name(d));
-                // INFO (not debug): device transitions are rare and critical
-                // for diagnosing input gaps.
-                eprintln!("[bridge][eis] device resumed '{name}' (emulating seq {})",
-                          self.emulate_seq);
-                self.log(&format!("device resumed '{name}' (emulating seq {})", self.emulate_seq));
+                let emulating = self.find_device(d)
+                    .map(|dev| dev.emulating).unwrap_or(false);
+                // Bug 6: while VR is idle (forwarder's `idle`), a resumed
+                // device must NOT auto-start emulation — the idle device +
+                // its held position is what stranded the pointer at the
+                // left edge under the physical mouse. The first VR command
+                // re-starts it (ensure_emulating).
+                if resume_op(self.vr_idle, emulating) == EmuOp::Start {
+                    self.emulate_seq = self.emulate_seq.wrapping_add(1);
+                    let seq = self.emulate_seq;
+                    if let Some(dev) = self.find_device_mut(d) {
+                        dev.ready = true;
+                        dev.emulating = true;
+                    }
+                    ei_device_start_emulating(d, seq);
+                    // INFO (not debug): device transitions are rare and
+                    // critical for diagnosing input gaps.
+                    eprintln!("[bridge][eis] device resumed '{name}' (emulating seq {seq})");
+                    self.log(&format!("device resumed '{name}' (emulating seq {seq})"));
+                } else {
+                    if let Some(dev) = self.find_device_mut(d) {
+                        dev.ready = true;
+                    }
+                    eprintln!("[bridge][eis] device resumed '{name}' — VR idle: \
+                               emulation deferred to the first VR command");
+                    self.log("device resumed while idle — emulation deferred");
+                }
                 if self.state != SessionState::Ready
                     && (self.pointer.as_ref().map(|p| p.ready).unwrap_or(false)
                         || self.pointer_abs.as_ref().map(|p| p.ready).unwrap_or(false)
@@ -459,6 +546,10 @@ impl EisSession {
                 };
                 if let Some(dev) = self.find_device_mut(d) {
                     dev.ready = false;
+                    // libei: pausing ends the emulation transaction and
+                    // resets logical state to neutral — no stop_emulating
+                    // needed (and none allowed) for a paused device.
+                    dev.emulating = false;
                 }
                 // INFO (not debug): a paused device means injected input is
                 // being dropped — exactly what diagnostics need to see.
@@ -482,6 +573,90 @@ impl EisSession {
             }
         }
         None
+    }
+
+    fn find_device(&self, d: *mut EisDevice) -> Option<&Device> {
+        if d.is_null() {
+            return None;
+        }
+        for slot in [&self.pointer, &self.pointer_abs, &self.keyboard] {
+            if let Some(dev) = slot.as_ref() {
+                if dev.ptr == d {
+                    return Some(dev);
+                }
+            }
+        }
+        None
+    }
+
+    // ---- emulation release / resume (bug 6: idle VR must not hold the
+    // pointer hostage — the physical mouse gets uncontested control) ----
+
+    /// VR went idle (forwarder `idle` command / forwarder disconnect):
+    /// release emulation on every ready device. An idle device still in the
+    /// emulating state holds its last absolute position over the shared
+    /// pointer — the state the physical mouse fought in the 2026-12-11
+    /// 16:32 window (pointer pinned at x=0 while cmds=0/dmov=0). libei:
+    /// stop_emulating is the sanctioned "device no longer sending events"
+    /// notification and the EIS implementation resets device state on stop;
+    /// the caller must have released held buttons/keys first (main.rs does,
+    /// from the socket tracking). Idempotent — the forwarder re-sends
+    /// `idle` every 5 s, and already-released devices produce no events
+    /// and no log spam. Returns the number of devices stopped.
+    pub fn release_emulation(&mut self) -> usize {
+        self.vr_idle = true;
+        let mut stopped = 0;
+        for slot in [&mut self.pointer, &mut self.pointer_abs, &mut self.keyboard] {
+            if let Some(dev) = slot.as_mut() {
+                if idle_op(dev.ready, dev.emulating) == EmuOp::Stop {
+                    unsafe { ei_device_stop_emulating(dev.ptr) };
+                    dev.emulating = false;
+                    stopped += 1;
+                    // INFO (not debug): rare + state-critical — this is the
+                    // moment the physical mouse becomes uncontested.
+                    eprintln!("[bridge][eis] EMU_RELEASED device '{}' (VR idle) — \
+                               emulation stopped; physical mouse/keyboard uncontested",
+                              dev.name);
+                } else {
+                    // Not ready (paused): the transaction already ended —
+                    // nothing to stop, just keep the flag honest.
+                    dev.emulating = false;
+                }
+            }
+        }
+        stopped
+    }
+
+    /// Before injecting through a device: if VR was idle (emulation
+    /// released), re-start the transaction. Sequence bump per libei; legal
+    /// after our own stop_emulating WITHOUT waiting for a new RESUMED
+    /// (deskflow's enter/leave pattern) — `ready` gates the paused case.
+    /// Clears the idle flag: a command means VR is active again.
+    fn ensure_emulating(&mut self, d: *mut EisDevice) -> Result<(), String> {
+        let (name, ready, emulating) = match self.find_device(d) {
+            Some(dev) => (dev.name.clone(), dev.ready, dev.emulating),
+            None => return Err(String::from("device gone")),
+        };
+        if !ready {
+            return Err(format!(
+                "device '{name}' not resumed (paused?) — cannot emulate"));
+        }
+        if inject_op(ready, emulating) == EmuOp::Start {
+            self.emulate_seq = self.emulate_seq.wrapping_add(1);
+            let seq = self.emulate_seq;
+            unsafe {
+                if let Some(dev) = self.find_device_mut(d) {
+                    dev.emulating = true;
+                }
+                ei_device_start_emulating(d, seq);
+            }
+            self.vr_idle = false;
+            // INFO (not debug): rare + state-critical — VR took the pointer
+            // back; the journal pairs this with the EMU_RELEASED line.
+            eprintln!("[bridge][eis] EMU_RESUMED device '{name}' (seq {seq}) — \
+                       VR active again");
+        }
+        Ok(())
     }
 
     unsafe fn clear_device(&mut self, d: *mut EisDevice, what: &str) {
@@ -566,6 +741,7 @@ impl EisSession {
 
     pub fn move_rel(&mut self, dx: f64, dy: f64) -> Result<(), String> {
         let d = self.rel_pointer().ok_or("no relative pointer device")?;
+        self.ensure_emulating(d)?;
         unsafe {
             ei_device_pointer_motion(d, dx, dy);
             ei_device_frame(d, self.now());
@@ -577,6 +753,7 @@ impl EisSession {
 
     pub fn move_abs(&mut self, x: f64, y: f64) -> Result<(), String> {
         let d = self.abs_pointer().ok_or("no absolute pointer device")?;
+        self.ensure_emulating(d)?;
         unsafe {
             ei_device_pointer_motion_absolute(d, x, y);
             ei_device_frame(d, self.now());
@@ -589,6 +766,7 @@ impl EisSession {
 
     pub fn click(&mut self, button: u32) -> Result<(), String> {
         let (d, tag) = self.button_device()?;
+        self.ensure_emulating(d)?;
         unsafe {
             ei_device_button_button(d, button, as_c_bool(true));
             ei_device_button_button(d, button, as_c_bool(false));
@@ -605,6 +783,7 @@ impl EisSession {
     /// by the per-client held-button tracking (R6-style) on disconnect.
     pub fn button_down(&mut self, button: u32) -> Result<(), String> {
         let (d, tag) = self.button_device()?;
+        self.ensure_emulating(d)?;
         unsafe {
             ei_device_button_button(d, button, as_c_bool(true));
             ei_device_frame(d, self.now());
@@ -618,6 +797,7 @@ impl EisSession {
     /// Release a previously held pointer button.
     pub fn button_up(&mut self, button: u32) -> Result<(), String> {
         let (d, tag) = self.button_device()?;
+        self.ensure_emulating(d)?;
         unsafe {
             ei_device_button_button(d, button, as_c_bool(false));
             ei_device_frame(d, self.now());
@@ -632,6 +812,7 @@ impl EisSession {
     /// discrete values (±120 per step).
     pub fn scroll(&mut self, steps: i32) -> Result<(), String> {
         let (d, tag) = self.scroll_device()?;
+        self.ensure_emulating(d)?;
         let discrete = steps.wrapping_mul(120);
         unsafe {
             ei_device_scroll_discrete(d, 0, discrete);
@@ -644,6 +825,7 @@ impl EisSession {
 
     pub fn key(&mut self, keycode: u32, press: bool) -> Result<(), String> {
         let d = self.kb().ok_or("no keyboard device")?;
+        self.ensure_emulating(d)?;
         unsafe {
             ei_device_keyboard_key(d, keycode, as_c_bool(press));
             ei_device_frame(d, self.now());
@@ -656,6 +838,7 @@ impl EisSession {
     /// Returns the number of characters actually typed.
     pub fn type_text(&mut self, text: &str) -> Result<u32, String> {
         let d = self.kb().ok_or("no keyboard device")?;
+        self.ensure_emulating(d)?;
         let mut typed = 0u32;
         for ch in text.chars() {
             match keycode::char_to_keycode(ch) {
@@ -726,13 +909,16 @@ impl EisSession {
             "uptime_s": uptime,
             "last_error": self.last_error,
             "last_abs": last_abs,
+            // bug-6 observability: true while VR is idle and the virtual
+            // devices are released (physical mouse/keyboard uncontested).
+            "vr_idle": self.vr_idle,
             "devices": {
                 "pointer": self.pointer.as_ref().map(|d| serde_json::json!({
-                    "name": d.name, "ready": d.ready })),
+                    "name": d.name, "ready": d.ready, "emulating": d.emulating })),
                 "pointer_abs": self.pointer_abs.as_ref().map(|d| serde_json::json!({
-                    "name": d.name, "ready": d.ready })),
+                    "name": d.name, "ready": d.ready, "emulating": d.emulating })),
                 "keyboard": self.keyboard.as_ref().map(|d| serde_json::json!({
-                    "name": d.name, "ready": d.ready })),
+                    "name": d.name, "ready": d.ready, "emulating": d.emulating })),
             },
             "stats": self.stats,
             "epoch": SystemTime::now()
@@ -765,9 +951,48 @@ mod tests {
         Device {
             ptr: 0x1 as *mut EisDevice,
             ready,
+            emulating: ready, // ready devices are emulating unless released
             name: String::from("test"),
             caps,
         }
+    }
+
+    // ---- bug-6 emulation state machine (pure decisions, no libei) ----
+
+    #[test]
+    fn resume_defers_emulation_while_vr_idle() {
+        // The bug-6 hole: a DEVICE_RESUMED during idle must NOT re-grab the
+        // pointer from the physical mouse — otherwise every Mutter pause/
+        // resume cycle (or EIS reconnect) would strand the mouse again.
+        assert_eq!(resume_op(true, false), EmuOp::None);   // idle → defer
+        assert_eq!(resume_op(false, false), EmuOp::Start); // active → start
+        // never a second start on an already-emulating device (violation)
+        assert_eq!(resume_op(false, true), EmuOp::None);
+        assert_eq!(resume_op(true, true), EmuOp::None);
+    }
+
+    #[test]
+    fn idle_stops_only_ready_emulating_devices() {
+        // ready + emulating → stop (the normal put-down release)
+        assert_eq!(idle_op(true, true), EmuOp::Stop);
+        // paused device: libei already ended the transaction on pause —
+        // stop_emulating for it would be out-of-contract
+        assert_eq!(idle_op(false, true), EmuOp::None);
+        assert_eq!(idle_op(false, false), EmuOp::None);
+        // released already → idempotent no-op (the 5 s re-send path)
+        assert_eq!(idle_op(true, false), EmuOp::None);
+    }
+
+    #[test]
+    fn inject_resumes_only_ready_released_devices() {
+        // ready + released (VR was idle) → restart before injecting
+        assert_eq!(inject_op(true, false), EmuOp::Start);
+        // ready + emulating → inject straight through
+        assert_eq!(inject_op(true, true), EmuOp::None);
+        // paused → cannot emulate (the kwin-mcp silent-drop lesson: never
+        // start_emulating on a device that isn't resumed)
+        assert_eq!(inject_op(false, false), EmuOp::None);
+        assert_eq!(inject_op(false, true), EmuOp::None);
     }
 
     const PTR_BTN: u32 = EI_DEVICE_CAP_POINTER | EI_DEVICE_CAP_BUTTON;
