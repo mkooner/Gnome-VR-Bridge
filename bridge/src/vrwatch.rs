@@ -28,6 +28,39 @@ const STABLE_UPTIME: Duration = Duration::from_secs(60);
 const MAX_FAILURES: u32 = 10;
 const KILL_GRACE: Duration = Duration::from_secs(2);
 
+/// Exit code vr-forward uses when SteamVR itself requested shutdown
+/// (VREvent_Quit → acknowledge → clean exit; forwarder's EXIT_RUNTIME_QUIT).
+/// A quit-driven exit is the runtime's doing, NOT a forwarder failure —
+/// proven 2026-12-11: three SIGKILLs (21:18:43, 21:21:22, 22:11:29), each
+/// 6 s after a Quit event the pre-fix forwarder ignored; the 24 s one even
+/// counted "failure 1/10" against the give-up streak.
+const EXIT_RUNTIME_QUIT: i32 = 3;
+
+/// How to read a forwarder exit:
+///  * `RuntimeQuit` — the runtime asked for it (VREvent_Quit): neither a
+///    failure nor a stability signal; the counter stays untouched. The next
+///    tick respawns if vrserver is still up (the user may be restarting
+///    SteamVR; the respawned forwarder retries VR_Init until the runtime is
+///    back, and this loop stops it when vrserver finally exits).
+///  * `Stable` — ran ≥ STABLE_UPTIME: a real event; the failure streak resets.
+///  * `Early` — died young: counts toward the give-up streak.
+#[derive(Debug, PartialEq, Eq)]
+enum ExitKind {
+    RuntimeQuit,
+    Stable,
+    Early,
+}
+
+fn classify_exit(status: &std::process::ExitStatus, uptime: Duration) -> ExitKind {
+    if status.code() == Some(EXIT_RUNTIME_QUIT) {
+        ExitKind::RuntimeQuit
+    } else if uptime >= STABLE_UPTIME {
+        ExitKind::Stable
+    } else {
+        ExitKind::Early
+    }
+}
+
 pub struct VrForwardSupervisor {
     child: Option<Child>,
     child_started: Option<Instant>,
@@ -144,21 +177,33 @@ impl VrForwardSupervisor {
                         .unwrap_or_default();
                     self.child = None;
                     self.child_started = None;
-                    if uptime >= STABLE_UPTIME {
-                        // ran fine for a while: this exit is a real event,
-                        // not a startup failure — next tick respawns fresh
-                        self.failures = 0;
-                        eprintln!("[bridge] vr-forward exited after {uptime:?} ({status}) — \
-                                   SteamVR still running, respawning");
-                    } else {
-                        self.failures += 1;
-                        eprintln!("[bridge] vr-forward exited early ({status}) after {uptime:?} \
-                                   — failure {}/{MAX_FAILURES}", self.failures);
-                        if self.failures >= MAX_FAILURES {
-                            self.gave_up = true;
-                            eprintln!("[bridge] vr-forward keeps failing — giving up until the \
-                                       SteamVR runtime restarts (check: journalctl --user -o cat \
-                                       | grep '\\[forward\\]')");
+                    match classify_exit(&status, uptime) {
+                        ExitKind::RuntimeQuit => {
+                            // SteamVR sent VREvent_Quit and the forwarder
+                            // exited cleanly: the runtime is shutting down
+                            // (or the user is restarting it). Not a failure —
+                            // the counter stays untouched either way.
+                            eprintln!("[bridge] vr-forward exited cleanly at SteamVR's \
+                                       request (after {uptime:?}) — runtime shutting \
+                                       down or restarting");
+                        }
+                        ExitKind::Stable => {
+                            // ran fine for a while: this exit is a real event,
+                            // not a startup failure — next tick respawns fresh
+                            self.failures = 0;
+                            eprintln!("[bridge] vr-forward exited after {uptime:?} ({status}) — \
+                                       SteamVR still running, respawning");
+                        }
+                        ExitKind::Early => {
+                            self.failures += 1;
+                            eprintln!("[bridge] vr-forward exited early ({status}) after {uptime:?} \
+                                       — failure {}/{MAX_FAILURES}", self.failures);
+                            if self.failures >= MAX_FAILURES {
+                                self.gave_up = true;
+                                eprintln!("[bridge] vr-forward keeps failing — giving up until the \
+                                           SteamVR runtime restarts (check: journalctl --user -o cat \
+                                           | grep '\\[forward\\]')");
+                            }
                         }
                     }
                 }
@@ -302,5 +347,50 @@ mod tests {
     fn shutdown_is_safe_without_child() {
         let mut s = VrForwardSupervisor::new();
         s.shutdown(); // must not panic or block
+    }
+
+    // ---- exit classification (bug A, 2026-12-12) ----
+
+    fn status_exited(code: i32) -> std::process::ExitStatus {
+        // unix wait-status encoding: the exit code lives in bits 8..15
+        use std::os::unix::process::ExitStatusExt;
+        std::process::ExitStatus::from_raw(code << 8)
+    }
+
+    fn status_signaled(sig: i32) -> std::process::ExitStatus {
+        // unix wait-status encoding: a terminating signal lives in the low bits
+        use std::os::unix::process::ExitStatusExt;
+        std::process::ExitStatus::from_raw(sig)
+    }
+
+    #[test]
+    fn quit_exit_is_runtime_quit_at_any_uptime() {
+        // The 2026-12-11 shapes: a VREvent_Quit-driven clean exit must never
+        // count toward the give-up streak — short (the 21:18:43 case, which
+        // pre-fix logged "failure 1/10" at 24 s) or long alike.
+        assert_eq!(classify_exit(&status_exited(EXIT_RUNTIME_QUIT),
+                                 Duration::from_secs(5)),
+                   ExitKind::RuntimeQuit);
+        assert_eq!(classify_exit(&status_exited(EXIT_RUNTIME_QUIT),
+                                 Duration::from_secs(300)),
+                   ExitKind::RuntimeQuit);
+    }
+
+    #[test]
+    fn signal_and_error_exits_keep_their_old_meaning() {
+        // 21:18:43 shape: SIGKILL after 24 s → early (counted)
+        assert_eq!(classify_exit(&status_signaled(9), Duration::from_secs(24)),
+                   ExitKind::Early);
+        // 22:11:29 shape: SIGKILL after 340 s → stable (counter resets)
+        assert_eq!(classify_exit(&status_signaled(9), Duration::from_secs(340)),
+                   ExitKind::Stable);
+        // ordinary error exits
+        assert_eq!(classify_exit(&status_exited(1), Duration::from_secs(10)),
+                   ExitKind::Early);
+        assert_eq!(classify_exit(&status_exited(0), Duration::from_secs(120)),
+                   ExitKind::Stable);
+        // boundary: exactly STABLE_UPTIME is stable
+        assert_eq!(classify_exit(&status_exited(1), STABLE_UPTIME),
+                   ExitKind::Stable);
     }
 }

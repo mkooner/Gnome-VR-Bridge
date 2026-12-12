@@ -83,8 +83,48 @@ unsafe extern "C" fn sys_string_prop(
     (s.len() - 1).min(size as usize - 1) as u32
 }
 
-unsafe extern "C" fn sys_poll_event(_ev: *mut sys::VREvent_t, _size: u32) -> bool {
+/// Quit injection for the bug-A proof (2026-12-12): with
+/// `MOCK_VR_QUIT_AFTER_SECS=N` set, PollNextEvent delivers ONE
+/// VREvent_Quit (pid = this process, forced = true) after N sim seconds —
+/// exactly what vrserver sends every client at shutdown. The real runtime's
+/// grace-then-SIGKILL behaviour is the forwarder's problem to answer; the
+/// mock just delivers the event.
+static QUIT_SENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+unsafe extern "C" fn sys_poll_event(ev: *mut sys::VREvent_t, size: u32) -> bool {
+    let after: Option<f32> = std::env::var("MOCK_VR_QUIT_AFTER_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok());
+    if let Some(after) = after {
+        if t() >= after
+            && !QUIT_SENT.swap(true, std::sync::atomic::Ordering::SeqCst)
+            && size >= std::mem::size_of::<sys::VREvent_t>() as u32
+        {
+            let e = ev as *mut sys::VREvent_t;
+            unsafe {
+                (*e).eventType = sys::EVREventType_VREvent_Quit as u32;
+                (*e).trackedDeviceIndex = u32::MAX; // k_UntrackedDeviceIndex
+                (*e).eventAgeSeconds = 0.0;
+                (*e).data.process.pid = std::process::id();
+                (*e).data.process.oldPid = 0;
+                (*e).data.process.bForced = true;
+                (*e).data.process.bConnectionLost = false;
+            }
+            return true;
+        }
+    }
     false // no events: the study event path stays idle
+}
+
+/// OpenVR's sanctioned "I received Quit and am exiting" signal (extends the
+/// runtime's kill timeout). The real table provides it; the mock must too,
+/// or the forwarder's acknowledge_quit_exiting() would panic on the crate's
+/// unwrap. MOCK_VR_ACK_MARKER: when set, write a marker file so the proof
+/// script can SEE the acknowledge happened (not just that it didn't panic).
+unsafe extern "C" fn sys_ack_quit() {
+    if let Ok(marker) = std::env::var("MOCK_VR_ACK_MARKER") {
+        let _ = std::fs::write(marker, b"acknowledged\n");
+    }
 }
 
 unsafe extern "C" fn sys_controller_state(
@@ -106,6 +146,7 @@ fn system_table() -> &'static sys::VR_IVRSystem_FnTable {
         tb.IsTrackedDeviceConnected = Some(sys_connected);
         tb.GetStringTrackedDeviceProperty = Some(sys_string_prop);
         tb.PollNextEvent = Some(sys_poll_event);
+        tb.AcknowledgeQuit_Exiting = Some(sys_ack_quit);
         tb.GetControllerState = Some(sys_controller_state);
         tb
     })

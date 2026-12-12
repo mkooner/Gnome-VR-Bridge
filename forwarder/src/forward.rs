@@ -599,6 +599,61 @@ fn laser_pose_usable(p: &openvr::TrackedDevicePose) -> bool {
     p.pose_is_valid() && matches!(trk_short(p), "OK" | "fallback-rotation-only")
 }
 
+/// Exit code for "SteamVR itself requested shutdown" (VREvent_Quit →
+/// acknowledge → clean exit). The daemon (bridge/src/vrwatch.rs) reads this
+/// as a runtime-driven exit: NOT a forwarder failure, never counted toward
+/// the give-up streak. Other codes in use: 1 = runtime error, 2 = usage.
+pub const EXIT_RUNTIME_QUIT: i32 = 3;
+
+/// `Some(forced)` when this event is the runtime telling US to quit
+/// (VREvent_Quit addressed to our pid). SteamVR sends Quit to each client
+/// at shutdown and SIGKILLs clients that ignore it after a ~6 s grace —
+/// proven 2026-12-11: three kills (21:18:43, 21:21:22, 22:11:29), each
+/// exactly 6 s after a `Quit(forced: true)` event this process logged and
+/// ignored, each followed by a failed respawn (`Init_ShuttingDown` /
+/// `IPC_ServerInitFailed`) and a "failure n/10" count against the daemon's
+/// give-up streak. Responding to Quit turns all of that into a clean exit.
+fn runtime_quit_for_us(ev: &Event) -> Option<bool> {
+    match ev {
+        Event::Quit(q) if q.pid == std::process::id() => Some(q.forced),
+        _ => None,
+    }
+}
+
+/// Tracks an unusable right-controller pose for the 10 s WARNING (bug C,
+/// 2026-12-12): when the bad streak began, and whether we already warned
+/// for THIS streak. The pre-fix latch (`warned_ctl_unusable`) was never
+/// reset, so only the first 10 s outage of a process ever warned — a
+/// recurring problem went silent for the rest of the session. The watch
+/// resets on recovery: a new outage warns again.
+struct UnusablePoseWatch {
+    bad_since: Option<Instant>,
+    warned: bool,
+}
+
+impl UnusablePoseWatch {
+    fn new() -> Self {
+        UnusablePoseWatch { bad_since: None, warned: false }
+    }
+
+    /// Pose usable again: end the streak, re-arm the warning.
+    fn note_usable(&mut self) {
+        self.bad_since = None;
+        self.warned = false;
+    }
+
+    /// Record an unusable frame. Returns true on the first frame past the
+    /// 10 s threshold (the caller logs, then calls [`mark_warned`]).
+    fn note_unusable(&mut self, now: Instant) -> bool {
+        let since = *self.bad_since.get_or_insert(now);
+        !self.warned && now.duration_since(since) >= Duration::from_secs(10)
+    }
+
+    fn mark_warned(&mut self) {
+        self.warned = true;
+    }
+}
+
 /// Best-effort read of the ACTUAL GNOME pointer position via the extension
 /// diagnostics D-Bus service (the same mechanism the e2e/sweep harnesses
 /// use). Feeds the beat's commanded-vs-applied comparison: `got` == `dabs`
@@ -1126,8 +1181,10 @@ pub fn run_forward() {
     // controller/headset tracking + liveness diagnostics (the 2026-12-10
     // sessions read frozen/invalid poses from unvalidated device slots and
     // had no way to see it — these make the code's own state observable)
-    let mut ctl_bad_since: Option<Instant> = None;
-    let mut warned_ctl_unusable = false;
+    let mut ctl_watch = UnusablePoseWatch::new();
+    // bug A (2026-12-12): set when VREvent_Quit addressed to us arrives —
+    // the frame loop breaks and run_forward exits with EXIT_RUNTIME_QUIT.
+    let mut runtime_quit = false;
     let mut last_role_check = Instant::now();
     let mut trk_r: &'static str = "n/a";
     let mut trk_h: &'static str = "n/a";
@@ -1649,7 +1706,13 @@ pub fn run_forward() {
                 })
                 .unwrap_or(false);
             if let Some(cp) = ctl_pose.filter(|_| ctl_ok) {
-                ctl_bad_since = None;
+                ctl_watch.note_usable();
+                // bug B (2026-12-12): the pose-gated invalid_streak
+                // increment (in the else branch below) only ever went UP —
+                // the beat logged a frozen "invalid×883" for the rest of a
+                // session while trk=R:OK (2026-12-11 22:06→22:11). A usable
+                // pose ends the streak.
+                laser_ptr.note_pose_usable();
                 let cm = cp.device_to_absolute_tracking();
                 // (2026-12-11: the old byte-identical "frozen pose" detector
                 // lived here. It was log-only despite claiming to hold output
@@ -1820,18 +1883,13 @@ pub fn run_forward() {
                 }
             } else {
                 laser_ptr.invalid_streak += 1;
-                if ctl_bad_since.is_none() {
-                    ctl_bad_since = Some(now);
-                }
-                if !warned_ctl_unusable
-                    && ctl_bad_since.map(|t| now.duration_since(t) >= Duration::from_secs(10)) == Some(true)
-                {
+                if ctl_watch.note_unusable(now) {
                     flog!("[forward] WARNING: no usable right-controller pose for 10 s \
                            (valid={}, trk={}) — laser idle. My code state: roles re-resolve \
                            every second, head yaw is latched, and the mapping activates \
                            automatically on the first usable pose.",
                           ctl_pose.map(|p| p.pose_is_valid()).unwrap_or(false), trk_r);
-                    warned_ctl_unusable = true;
+                    ctl_watch.mark_warned();
                 }
             }
             laser_ptr.reset_smoothing();
@@ -1868,6 +1926,21 @@ pub fn run_forward() {
                     None => break,
                 },
             };
+            // ---- runtime shutdown (bug A fix, 2026-12-12) ----
+            // VREvent_Quit addressed to OUR pid: the runtime is shutting
+            // down. Ignoring it = SIGKILL at the ~6 s grace (proven ×3).
+            // Acknowledge (OpenVR's sanctioned "I'm exiting" signal — it
+            // extends the kill timeout) and leave with the dedicated code
+            // the daemon doesn't count as a failure. Control flow, not
+            // observation: runs before any study filter/limiter.
+            if let Some(forced) = runtime_quit_for_us(&ev.event) {
+                flog!("[forward] VREvent_Quit (forced={forced}) — SteamVR is shutting \
+                       down: acknowledging and exiting cleanly (code {EXIT_RUNTIME_QUIT}, \
+                       not a SIGKILL)");
+                sys.acknowledge_quit_exiting();
+                runtime_quit = true;
+                break;
+            }
             // Collect overlay handles regardless of the study filter/limiter
             // (the geometry probe needs every one).
             if let Event::OverlayFocusChanged(ov) = &ev.event {
@@ -1882,6 +1955,9 @@ pub fn run_forward() {
             if study_keep(&ev) && ev_lim.allow() {
                 study_event(study_t0.elapsed().as_millis() as u64, &ev);
             }
+        }
+        if runtime_quit {
+            break; // leave the frame loop — the clean-exit path below runs
         }
 
         // Laser-intersection probe — the "find the arrow's location" route.
@@ -2307,7 +2383,16 @@ pub fn run_forward() {
             } else {
                 match laser_ptr.last_hit {
                     Some((x, y)) => format!("({x:.0},{y:.0})"),
-                    None => format!("invalid×{}", laser_ptr.invalid_streak),
+                    // streak>0: consecutive frames WITHOUT a usable controller
+                    // pose (bug B fix: a true streak now — resets on the first
+                    // usable frame). streak==0 + no hit: the pose is fine, the
+                    // ray simply is not on the virtual screen — "miss", not
+                    // "invalid" (pre-fix the beat showed a frozen "invalid×883"
+                    // while trk=R:OK — misleading by construction).
+                    None if laser_ptr.invalid_streak > 0 => {
+                        format!("invalid×{}", laser_ptr.invalid_streak)
+                    }
+                    None => "miss".to_string(),
                 }
             };
             match &action_sample {
@@ -2338,6 +2423,17 @@ pub fn run_forward() {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+
+    // Only reachable via the runtime_quit break above: SteamVR asked us to
+    // quit (VREvent_Quit). Flush the logger FIRST — process::exit kills the
+    // logger thread instantly, mid-queue, and the quit line is the evidence
+    // the fix worked — then leave with the dedicated code the daemon reads
+    // as "runtime-driven exit, not a failure" (bridge/src/vrwatch.rs).
+    // OpenVR state and the bridge socket are reclaimed by process exit; the
+    // daemon releases the virtual devices on client disconnect and injects
+    // up-events for anything still held.
+    log::shutdown();
+    std::process::exit(EXIT_RUNTIME_QUIT);
 }
 
 // ------------------------------------------------------------------- sim mode
@@ -2661,6 +2757,58 @@ mod tests {
         assert!(!laser_pose_usable(&mk(true, 101)), "calibrating-out-of-range");
         assert!(!laser_pose_usable(&mk(true, 201)), "out-of-range");
         assert!(!laser_pose_usable(&mk(false, 200)), "invalid pose");
+    }
+
+    /// Bug A (2026-12-12): the quit predicate matches ONLY VREvent_Quit
+    /// addressed to our own pid. SteamVR broadcasts Quit/ProcessQuit/
+    /// QuitAcknowledged for OTHER pids too — acting on those would have us
+    /// quit when an unrelated client is asked to leave.
+    #[test]
+    fn runtime_quit_predicate_matches_only_our_pid() {
+        use openvr::system::event::Process;
+        let us = Process { pid: std::process::id(), old_pid: 0, forced: true };
+        let other = Process { pid: std::process::id() + 4242, old_pid: 0, forced: true };
+        assert_eq!(runtime_quit_for_us(&Event::Quit(us)), Some(true),
+                   "our pid, forced");
+        let unf = Process { pid: std::process::id(), old_pid: 0, forced: false };
+        assert_eq!(runtime_quit_for_us(&Event::Quit(unf)), Some(false),
+                   "our pid, unforced");
+        assert_eq!(runtime_quit_for_us(&Event::Quit(other)), None,
+                   "another process's quit is not ours");
+        // look-alike events for our pid must NOT trigger the quit path
+        assert_eq!(runtime_quit_for_us(&Event::ProcessQuit(us)), None);
+        assert_eq!(runtime_quit_for_us(&Event::QuitAcknowledged(us)), None);
+    }
+
+    /// Bug C (2026-12-12): the 10 s unusable-pose WARNING is per-streak —
+    /// after the pose recovers, a NEW 10 s outage must warn again. The
+    /// pre-fix latch was never reset: only the first outage of a process
+    /// ever warned (a recurring problem went silent).
+    #[test]
+    fn unusable_pose_warning_rearms_after_recovery() {
+        let mut w = UnusablePoseWatch::new();
+        let t0 = Instant::now();
+        // outage starts at t0+5s (the first bad frame anchors the streak)
+        assert!(!w.note_unusable(t0 + Duration::from_secs(5)));
+        assert!(!w.note_unusable(t0 + Duration::from_secs(14)),
+                "9 s in: not yet");
+        assert!(w.note_unusable(t0 + Duration::from_secs(15)),
+                "10 s in: warn");
+        w.mark_warned();
+        assert!(!w.note_unusable(t0 + Duration::from_secs(60)),
+                "still bad, already warned: silent");
+        // recovery re-arms
+        w.note_usable();
+        assert!(!w.note_unusable(t0 + Duration::from_secs(70)),
+                "new outage, first frame");
+        assert!(w.note_unusable(t0 + Duration::from_secs(80)),
+                "a NEW outage warns again (the bug-C fix)");
+        w.mark_warned();
+        assert!(!w.note_unusable(t0 + Duration::from_secs(90)));
+        // a fresh watch starts unarmed
+        let mut w2 = UnusablePoseWatch::new();
+        assert!(!w2.note_unusable(t0));
+        assert_eq!(w2.bad_since, Some(t0));
     }
 
     /// laser-control.json parsing (the extension writes this file; the

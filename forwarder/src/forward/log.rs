@@ -16,9 +16,9 @@
 // journal does.
 
 use std::io::Write;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Bounded so backpressure manifests as counted drops, never as blocking.
@@ -26,6 +26,13 @@ const QUEUE_CAP: usize = 8192;
 
 static TX: OnceLock<SyncSender<String>> = OnceLock::new();
 static DROPPED: AtomicU64 = AtomicU64::new(0);
+/// Set by [`shutdown`]: the logger thread stops its receive loop at the next
+/// tick (<=200 ms) and drains the queue before exiting.
+static STOP: AtomicBool = AtomicBool::new(false);
+/// The logger thread, so [`shutdown`] can wait for the drain. Mutex-wrapped:
+/// `JoinHandle::join` consumes the handle, and it must be taken out exactly
+/// once (a second shutdown would find None and skip the join).
+static HANDLE: OnceLock<Mutex<Option<std::thread::JoinHandle<()>>>> = OnceLock::new();
 
 /// Start the logger thread. Call once, early. Before this, `line` writes
 /// directly (startup ordering is preserved: those writes are synchronous).
@@ -34,7 +41,7 @@ pub fn init() {
     if TX.set(tx).is_err() {
         return; // already initialized
     }
-    std::thread::spawn(move || {
+    let handle = std::thread::spawn(move || {
         let mut report_at = Instant::now() + Duration::from_secs(10);
         loop {
             // recv_timeout keeps the thread responsive to drop reports;
@@ -49,7 +56,11 @@ pub fn init() {
                     let _ = writeln!(out, "{line}");
                     let _ = out.flush();
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if STOP.load(Ordering::Relaxed) {
+                        break; // shutdown(): drain below, then exit
+                    }
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
             if DROPPED.load(Ordering::Relaxed) > 0 && Instant::now() >= report_at {
@@ -69,6 +80,29 @@ pub fn init() {
         }
         let _ = std::io::stdout().flush();
     });
+    let _ = HANDLE.get_or_init(|| Mutex::new(None));
+    if let Some(holder) = HANDLE.get() {
+        *holder.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    }
+}
+
+/// Stop logging and flush everything queued, blocking until the logger
+/// thread has drained and exited. Call this immediately before a process
+/// exit so the final evidence lines reach the journal — `process::exit`
+/// kills every other thread instantly, mid-queue (the quit-exit proof of
+/// 2026-12-12 depends on this: the VREvent_Quit line must be visible).
+///
+/// Bounded in practice: the thread notices STOP within 200 ms and the drain
+/// is capped at QUEUE_CAP lines. A permanently wedged stdout would hold the
+/// join — the pre-fix behaviour (SIGKILL at the runtime's grace period) is
+/// the fallback there anyway, so nothing regresses.
+pub fn shutdown() {
+    STOP.store(true, Ordering::Relaxed);
+    if let Some(holder) = HANDLE.get() {
+        if let Some(h) = holder.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = h.join();
+        }
+    }
 }
 
 /// Log one line. Never blocks: drops (and counts) when the queue is full.

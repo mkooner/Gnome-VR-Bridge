@@ -304,6 +304,17 @@ impl LaserPointer {
         }
     }
 
+    /// Record a frame whose right-controller pose PASSED the caller's pose
+    /// gate (usable: valid + OK/fallback-rotation-only). The streak counts
+    /// CONSECUTIVE unusable frames — the live loop increments it when the
+    /// pose gate fails, so a usable frame must end it. Pre-fix the streak
+    /// only ever went UP: the beat logged a frozen `invalid×883` for the
+    /// rest of a session while `trk=R:OK` (2026-12-11 22:06→22:11), because
+    /// nothing reset it on pose recovery.
+    pub fn note_pose_usable(&mut self) {
+        self.invalid_streak = 0;
+    }
+
     /// The laser is NOT pointing at the virtual screen (the ray missed the
     /// desktop view). Release the pointer: forget the EMA smoothing state so
     /// the next hit SNAPS to the new position instead of gliding from a stale
@@ -717,6 +728,25 @@ mod tests {
         }
         lp.reset_smoothing();
         assert!(lp.smoothed.is_none()); // long loss: forget, snap on re-acquire
+    }
+
+    /// Bug B (2026-12-12): the pose-gated streak only ever went UP pre-fix —
+    /// a usable pose must end it, or the beat logs a frozen `invalid×N` for
+    /// the rest of the session (2026-12-11: ×883 frozen while trk=R:OK).
+    #[test]
+    fn pose_recovery_ends_the_invalid_streak() {
+        let mut lp = LaserPointer::new();
+        lp.invalid_streak = 883; // the exact frozen value from the 22:06 session
+        lp.note_pose_usable();
+        assert_eq!(lp.invalid_streak, 0, "a usable pose ends the streak");
+        // and the streak still accumulates again on the next unusable frames
+        lp.invalid_streak += 1;
+        assert_eq!(lp.invalid_streak, 1);
+        // feed_raw (a real hit) also ends it — both paths must agree
+        lp.invalid_streak = 50;
+        let cfg = LaserCfg::default();
+        lp.feed_raw((100.0, 100.0), &cfg);
+        assert_eq!(lp.invalid_streak, 0);
     }
 
     #[test]
