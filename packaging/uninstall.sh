@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
 #
 # uninstall.sh — user-level removal of GNOME VR Bridge.
 #

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 # GNOME VR Bridge — convenience targets
 #
 # The daemon must be running for the test targets:

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //! Scripted session for the mock runtime: trajectory, pose construction,
 //! action values. Pure data — no ABI here (see lib.rs).
 use openvr_sys as sys;

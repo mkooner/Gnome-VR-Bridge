@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
 # focused click test: right vs left button via uinput + EIS
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"

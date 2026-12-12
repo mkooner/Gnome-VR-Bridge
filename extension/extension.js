@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 // GNOME VR Bridge — GNOME Shell extension (self-contained: UI + daemon supervisor).
 //
 // The extension is the whole product from the user's perspective:

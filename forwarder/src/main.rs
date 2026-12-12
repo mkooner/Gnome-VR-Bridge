@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //! vr-forward — SteamVR controller input forwarder for gnome-vr-bridge.
 //!
 //! Modes:

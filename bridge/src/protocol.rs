@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 // Line-based VR input protocol parsing.
 //
 // Protocol (documented in docs/VR_INPUT_PROTOCOL.md):

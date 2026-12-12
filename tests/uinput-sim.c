@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 /*
  * uinput-sim.c — Kernel-level input simulator for GNOME VR Bridge testing.
  *

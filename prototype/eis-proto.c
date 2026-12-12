@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 /*
  * eis-proto.c — Minimal EIS virtual input prototype for GNOME VR Bridge.
  *

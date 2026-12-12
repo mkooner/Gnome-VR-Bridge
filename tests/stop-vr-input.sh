@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
 # stop-vr-input.sh — stop the long-lived EIS virtual input daemon.
 set -u
 GVRB_DIR=/tmp/opencode/gvrb

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 // GNOME VR Bridge — background service.
 //
 // Holds a long-lived XDG RemoteDesktop portal session (EIS/libei), exposes a

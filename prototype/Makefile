@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 CC ?= gcc
 CFLAGS ?= -O2 -g -Wall -Wextra -Wno-unused-parameter
 PKGS := libei-1.0 liboeffis-1.0

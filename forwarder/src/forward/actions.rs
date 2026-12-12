@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //! Action API input path (IVRInput) — the supported way to read SteamVR
 //! controller state.
 //!

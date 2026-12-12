@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 // SteamVR watcher: keeps `vr-forward` alive exactly while the SteamVR
 // runtime (vrserver) runs, and stops it when SteamVR exits.
 //

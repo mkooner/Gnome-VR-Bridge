@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 // Keycode mapping: characters and key names → Linux evdev keycodes.
 // Mutter's EIS seat has no TEXT capability (verified on 51.2), so all text
 // input goes through raw keycodes with synthesized modifiers.

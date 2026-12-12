@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
 #
 # start-vr-input.sh — start the long-lived EIS virtual input daemon.
 #

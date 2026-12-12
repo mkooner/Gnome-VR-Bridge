@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 // GNOME VR Bridge — extension preferences.
 //
 // Opened from the settings (gear) button of ANY extensions app: Extension

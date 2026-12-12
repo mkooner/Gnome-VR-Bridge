@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
 #
 # click-focus-scan.sh — EIS click scan with a HUMAN ORACLE (no app launching).
 #

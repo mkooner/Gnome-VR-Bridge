@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
 """screencast-probe — diagnose ScreenCast portal capture for VR desktop viewing.
 
 Reproduces exactly what Steam's CDesktopCapturePipeWire does (CreateSession ->

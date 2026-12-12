@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 // Non-blocking logging for the live loop.
 //
 // Root-cause fix (2026-12-10 session forensics): forwarder pid 693802 went

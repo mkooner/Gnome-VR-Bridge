@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
 # click-offset test: how close can clicks from two different input devices
 # be before one is dropped? Also verifies button attribution.
 set -u

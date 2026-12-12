@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
 # order test: which click gets dropped at gap 0 — the second arrival, or EIS specifically?
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"

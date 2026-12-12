@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //! Probe-driven laser→pointer calibration ("two cursors, one spot").
 //!
 //! The XSECT probe (`ComputeOverlayIntersection`) returns the laser ray's

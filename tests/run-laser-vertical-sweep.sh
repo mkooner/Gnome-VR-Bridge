@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-only
 # run-laser-vertical-sweep.sh — effect-level proof that the Y axis moves
 # across the WHOLE desktop through the real pipeline, without VR.
 #

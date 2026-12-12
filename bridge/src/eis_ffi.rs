@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 // FFI bindings to system libei + liboeffis (C API, verified against libei 1.6.0
 // headers on Arch). Hand-written to avoid dependence on third-party wrapper
 // crate maturity; the C API surface we use is stable and documented.

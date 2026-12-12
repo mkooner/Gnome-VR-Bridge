@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
 # calibration-app-test.sh — headless self-test for the standalone
 # calibration app (app/calibration-app.js).
 #

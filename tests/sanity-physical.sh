@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
 # quick physical-path sanity: observer + uinput-sim
 set -x
 cd "$(dirname "$0")"

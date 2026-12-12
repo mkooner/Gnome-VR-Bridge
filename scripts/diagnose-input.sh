@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
 # diagnose-input.sh — snapshot everything needed to debug "input delivered but
 # nothing happened" / "wrong window activated" reports (investigation Phase 7).
 #

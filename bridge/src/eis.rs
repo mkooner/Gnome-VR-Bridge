@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 // EIS session state machine: portal connection (liboeffis) + libei sender,
 // virtual device tracking, input injection, reconnect support.
 //

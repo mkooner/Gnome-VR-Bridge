@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-only
 # run-vr-simulation.sh — full-loop simulation WITHOUT SteamVR or VR hardware.
 #
 # Objective: prove the GNOME pointer and the VR controller cursor are ALWAYS

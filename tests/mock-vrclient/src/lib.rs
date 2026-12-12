@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //! Mock OpenVR runtime ("vrclient.so") — effect-level simulation of the
 //! gnome-vr-bridge pipeline WITHOUT SteamVR or VR hardware.
 //!

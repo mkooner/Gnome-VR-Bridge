@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
 #
 # run-app-matrix-test.sh — repeatable EIS delivery matrix (no VR hardware).
 #

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 /*
  * capture-observe.c — Mutter InputCapture diagnostic tool.
  *

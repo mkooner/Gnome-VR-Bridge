@@ -184,4 +184,8 @@ for the fidelity/circularity analysis.
 
 ## License
 
-TBD — to be chosen before any public release.
+**GPL-3.0-only** — see [LICENSE](LICENSE).
+
+Copyright (C) 2026 Mehrab Kooner. Every source file carries the matching
+`SPDX-License-Identifier: GPL-3.0-only` header, and both crate manifests
+declare `license = "GPL-3.0-only"`.

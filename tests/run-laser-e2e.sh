@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-only
 # run-laser-e2e.sh — effect-level proof of the laser pipeline WITHOUT VR.
 #
 # Chain proven: synthetic poses → REAL laser math (vr-forward laser-test)

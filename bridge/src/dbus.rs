@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 // D-Bus service for the GNOME extension and other system integrations.
 //
 // Bus name:  io.github.gnomevrbridge

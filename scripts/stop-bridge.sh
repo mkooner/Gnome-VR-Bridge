@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
 #
 # stop-bridge.sh — graceful stop of the gnome-vr-bridge daemon.
 #

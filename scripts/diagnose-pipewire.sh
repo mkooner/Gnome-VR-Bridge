@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
 #
 # diagnose-pipewire.sh — PipeWire / screen-capture diagnostics for the VR
 # desktop stack (WayVR/SteamVR desktop viewing + gnome-vr-bridge input).

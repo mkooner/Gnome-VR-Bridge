@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
 """capture-cursor-check — capture the desktop with an EMBEDDED-cursor
 ScreenCast stream (exactly what SteamVR's desktop view requests) and save
 frames so the number of rendered cursors can be counted/inspected.

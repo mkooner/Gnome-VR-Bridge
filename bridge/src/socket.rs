@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 // Unix socket server for the VR input interface.
 //
 // Multi-client, line-based, non-blocking. Socket is created 0600 inside a

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
 #
 # soak-test.sh — 30-minute stability soak for the gnome-vr-bridge daemon.
 #

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
 """Continuous sync audit for the VR simulation (tests/run-vr-simulation.sh).
 
 Objective: the GNOME pointer must ALWAYS be at the coordinates the VR

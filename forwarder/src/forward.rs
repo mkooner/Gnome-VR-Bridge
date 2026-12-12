@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //! Forward mode: map PSVR2 controller state → gnome-vr-bridge socket commands.
 //!
 //! The mapping is derived from the driver's own input profiles and legacy

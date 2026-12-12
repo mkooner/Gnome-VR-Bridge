@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 // Laser pointing: map the right controller's pointing DIRECTION onto the
 // screen → absolute pointer coordinates (physical pixels) for the bridge's
 // `abs` command.

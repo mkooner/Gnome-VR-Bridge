@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
 """AT-SPI observation helper for GNOME VR Bridge input diagnostics (scratch).
 
 Read-only: lists windows with screen extents, finds a window by title/app

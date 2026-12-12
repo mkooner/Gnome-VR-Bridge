@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 // Screen geometry from Mutter's DisplayConfig.
 //
 // The forwarder's laser mode maps the controller's pointing direction to
