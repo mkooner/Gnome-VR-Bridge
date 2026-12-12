@@ -592,18 +592,19 @@ impl EisSession {
     // ---- emulation release / resume (bug 6: idle VR must not hold the
     // pointer hostage — the physical mouse gets uncontested control) ----
 
-    /// VR went idle (forwarder `idle` command / forwarder disconnect):
-    /// release emulation on every ready device. An idle device still in the
-    /// emulating state holds its last absolute position over the shared
-    /// pointer — the state the physical mouse fought in the 2026-12-11
-    /// 16:32 window (pointer pinned at x=0 while cmds=0/dmov=0). libei:
-    /// stop_emulating is the sanctioned "device no longer sending events"
-    /// notification and the EIS implementation resets device state on stop;
-    /// the caller must have released held buttons/keys first (main.rs does,
-    /// from the socket tracking). Idempotent — the forwarder re-sends
-    /// `idle` every 5 s, and already-released devices produce no events
-    /// and no log spam. Returns the number of devices stopped.
-    pub fn release_emulation(&mut self) -> usize {
+    /// VR went idle (forwarder `idle` command) or the last VR client went
+    /// away: release emulation on every ready device. An idle device still
+    /// in the emulating state holds its last absolute position over the
+    /// shared pointer — the state the physical mouse fought in the
+    /// 2026-12-11 16:32 window (pointer pinned at x=0 while cmds=0/dmov=0).
+    /// libei: stop_emulating is the sanctioned "device no longer sending
+    /// events" notification and the EIS implementation resets device state
+    /// on stop; the caller must have released held buttons/keys first
+    /// (main.rs does, from the socket tracking). Idempotent — the
+    /// forwarder re-sends `idle` every 5 s, and already-released devices
+    /// produce no events and no log spam. `why` names the trigger in the
+    /// log. Returns the number of devices stopped.
+    pub fn release_emulation(&mut self, why: &str) -> usize {
         self.vr_idle = true;
         let mut stopped = 0;
         for slot in [&mut self.pointer, &mut self.pointer_abs, &mut self.keyboard] {
@@ -614,7 +615,7 @@ impl EisSession {
                     stopped += 1;
                     // INFO (not debug): rare + state-critical — this is the
                     // moment the physical mouse becomes uncontested.
-                    eprintln!("[bridge][eis] EMU_RELEASED device '{}' (VR idle) — \
+                    eprintln!("[bridge][eis] EMU_RELEASED device '{}' ({why}) — \
                                emulation stopped; physical mouse/keyboard uncontested",
                               dev.name);
                 } else {

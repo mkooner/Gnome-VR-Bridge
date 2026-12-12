@@ -107,7 +107,7 @@ fn execute_command(session: &mut EisSession, server: &mut SocketServer,
                 let (keys, buttons) = server.take_held_all();
                 release_held(session, keys, buttons, "VR idle");
             }
-            session.release_emulation();
+            session.release_emulation("VR idle");
             "OK\n".into()
         }
         other => {
@@ -439,18 +439,25 @@ fn main() {
                 if lines.len() == 1 && lines[0] == DISCONNECTED {
                     let (keys, buttons) = server.remove_client(i);
                     release_held(&mut session, keys, buttons, "client disconnect");
-                    // The VR client is gone (SteamVR exited, crashed, or was
-                    // killed): release the virtual devices too, so the
-                    // physical mouse never fights a held idle device — the
-                    // SIGKILL-proof counterpart of the forwarder's `idle`.
-                    session.release_emulation();
+                    // NO clients left → nobody is using the virtual devices:
+                    // release them so the physical mouse never fights a held
+                    // idle device (the SIGKILL-proof counterpart of the
+                    // forwarder's `idle` — covers crashes and vrwatch kills).
+                    // With other clients still connected, their emulation
+                    // stands (a test client going away must not release the
+                    // forwarder's devices).
+                    if server.client_count() == 0 {
+                        session.release_emulation("client disconnect");
+                    }
                     continue;
                 }
                 for line in lines {
                     if line == DISCONNECTED {
                         let (keys, buttons) = server.remove_client(i);
                         release_held(&mut session, keys, buttons, "client disconnect");
-                        session.release_emulation();
+                        if server.client_count() == 0 {
+                            session.release_emulation("client disconnect");
+                        }
                         break;
                     }
                     let resp = execute_command(&mut session, &mut server, i, &line, &vrwatch);
