@@ -14,6 +14,8 @@
 //     runtime needs time to come up after vrserver starts)
 //   * forwarder ran stably (>60 s)     → failure counter resets
 //   * 10 failures in a row             → give up until vrserver restarts
+//   * SteamVR asked the forwarder to quit → none for that vrserver any
+//     more: it is shutting down; the next vrserver (another pid) gets one
 //   * vrserver exits                   → SIGTERM (2 s grace) then SIGKILL
 //   * daemon shutdown                  → same teardown (no orphans; the
 //     forwarder also self-exits if the bridge socket dies)
@@ -38,10 +40,11 @@ const EXIT_RUNTIME_QUIT: i32 = 3;
 
 /// How to read a forwarder exit:
 ///  * `RuntimeQuit` — the runtime asked for it (VREvent_Quit): neither a
-///    failure nor a stability signal; the counter stays untouched. The next
-///    tick respawns if vrserver is still up (the user may be restarting
-///    SteamVR; the respawned forwarder retries VR_Init until the runtime is
-///    back, and this loop stops it when vrserver finally exits).
+///    failure nor a stability signal; the counter stays untouched. That
+///    vrserver gets no forwarder again, only its successor does: it takes
+///    seconds to exit, and the one respawned meanwhile retried VR_Init until
+///    it was gone, which STARTED SteamVR again (2026-12-13: closing SteamVR
+///    brought it back 3 s later, every time, until it was killed).
 ///  * `Stable` — ran ≥ STABLE_UPTIME: a real event; the failure streak resets.
 ///  * `Early` — died young: counts toward the give-up streak.
 #[derive(Debug, PartialEq, Eq)]
@@ -67,7 +70,12 @@ pub struct VrForwardSupervisor {
     last_attempt: Option<Instant>,
     failures: u32,
     gave_up: bool,
-    vr_was_up: bool,
+    /// The running vrserver, as of the last tick.
+    vr_pid: Option<u32>,
+    /// The vrserver the child was started for.
+    child_vr_pid: Option<u32>,
+    /// The vrserver that asked the forwarder to quit: it is shutting down.
+    quitting_pid: Option<u32>,
     logged_wait_ready: bool,
     binary: Option<PathBuf>,
     binary_resolved: bool,
@@ -82,7 +90,9 @@ impl VrForwardSupervisor {
             last_attempt: None,
             failures: 0,
             gave_up: false,
-            vr_was_up: false,
+            vr_pid: None,
+            child_vr_pid: None,
+            quitting_pid: None,
             logged_wait_ready: false,
             binary: None,
             binary_resolved: false,
@@ -119,11 +129,9 @@ impl VrForwardSupervisor {
         None
     }
 
-    /// True while the SteamVR runtime process (vrserver) exists.
-    fn vrserver_running() -> bool {
-        let Ok(entries) = std::fs::read_dir("/proc") else {
-            return false;
-        };
+    /// The SteamVR runtime process (vrserver), if there is one.
+    fn vrserver_pid() -> Option<u32> {
+        let entries = std::fs::read_dir("/proc").ok()?;
         for entry in entries.flatten() {
             let name = entry.file_name();
             let Some(name_str) = name.to_str() else { continue };
@@ -132,11 +140,11 @@ impl VrForwardSupervisor {
             }
             if let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) {
                 if comm.trim() == "vrserver" {
-                    return true;
+                    return name_str.parse().ok();
                 }
             }
         }
-        false
+        None
     }
 
     /// Called from the daemon main loop; self-throttles to CHECK_INTERVAL.
@@ -146,9 +154,15 @@ impl VrForwardSupervisor {
         }
         self.last_check = Instant::now();
 
-        let up = Self::vrserver_running();
-        if up != self.vr_was_up {
-            self.vr_was_up = up;
+        self.update(Self::vrserver_pid(), session_ready);
+    }
+
+    /// One tick with the vrserver there is now.
+    fn update(&mut self, pid: Option<u32>, session_ready: bool) {
+        let up = pid.is_some();
+        // Another pid is another session, whether or not a tick saw the gap.
+        if pid != self.vr_pid {
+            self.vr_pid = pid;
             if up {
                 eprintln!("[bridge] SteamVR runtime detected — VR input will start automatically");
                 // fresh session: reset the failure streak
@@ -179,13 +193,14 @@ impl VrForwardSupervisor {
                     self.child_started = None;
                     match classify_exit(&status, uptime) {
                         ExitKind::RuntimeQuit => {
+                            self.quitting_pid = self.child_vr_pid;
                             // SteamVR sent VREvent_Quit and the forwarder
                             // exited cleanly: the runtime is shutting down
                             // (or the user is restarting it). Not a failure —
                             // the counter stays untouched either way.
                             eprintln!("[bridge] vr-forward exited cleanly at SteamVR's \
-                                       request (after {uptime:?}) — runtime shutting \
-                                       down or restarting");
+                                       request (after {uptime:?}) — waiting for the \
+                                       next SteamVR session");
                         }
                         ExitKind::Stable => {
                             // ran fine for a while: this exit is a real event,
@@ -218,6 +233,9 @@ impl VrForwardSupervisor {
         if self.gave_up {
             return;
         }
+        if self.vr_pid.is_some() && self.vr_pid == self.quitting_pid {
+            return; // shutting down: a forwarder started now would bring SteamVR back
+        }
         if !session_ready {
             if !self.logged_wait_ready {
                 self.logged_wait_ready = true;
@@ -246,6 +264,7 @@ impl VrForwardSupervisor {
                 eprintln!("[bridge] started vr-forward (pid {})", child.id());
                 self.child = Some(child);
                 self.child_started = Some(Instant::now());
+                self.child_vr_pid = self.vr_pid;
                 self.last_attempt = Some(Instant::now());
             }
             Err(e) => {
@@ -303,7 +322,7 @@ impl VrForwardSupervisor {
         match &self.child {
             Some(c) => ("running", Some(c.id())),
             None if self.gave_up => ("gave_up", None),
-            None if self.vr_was_up => ("waiting", None),
+            None if self.vr_pid.is_some() => ("waiting", None),
             None => ("stopped", None),
         }
     }
@@ -316,8 +335,8 @@ mod tests {
     #[test]
     fn vrserver_detection_runs_without_panic() {
         // whatever the machine, the scan must complete and be consistent
-        let a = VrForwardSupervisor::vrserver_running();
-        let b = VrForwardSupervisor::vrserver_running();
+        let a = VrForwardSupervisor::vrserver_pid();
+        let b = VrForwardSupervisor::vrserver_pid();
         assert_eq!(a, b);
     }
 
@@ -336,7 +355,7 @@ mod tests {
         // really is; the safe universal assertion: no child appears when
         // vrserver is absent
         s.last_check = Instant::now() - CHECK_INTERVAL;
-        if !VrForwardSupervisor::vrserver_running() {
+        if VrForwardSupervisor::vrserver_pid().is_none() {
             s.tick(true);
             assert!(s.child.is_none());
             assert_eq!(s.status().0, "stopped");
@@ -347,6 +366,71 @@ mod tests {
     fn shutdown_is_safe_without_child() {
         let mut s = VrForwardSupervisor::new();
         s.shutdown(); // must not panic or block
+    }
+
+    // ---- SteamVR closing (2026-12-13) ----
+
+    /// A supervisor whose forwarder is this shell command.
+    fn with_forwarder(name: &str, script: &str) -> (VrForwardSupervisor, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("gvrb-test-{name}-{}", std::process::id()));
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut s = VrForwardSupervisor::new();
+        s.binary = Some(path.clone());
+        s.binary_resolved = true;
+        (s, path)
+    }
+
+    /// Ticks with this vrserver for a while, without the retry spacing.
+    fn run(s: &mut VrForwardSupervisor, pid: Option<u32>, ticks: u32) {
+        for _ in 0..ticks {
+            s.last_attempt = None;
+            s.update(pid, true);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn closing_steamvr_gets_no_new_forwarder() {
+        let (mut s, path) = with_forwarder("quit", &format!("exit {EXIT_RUNTIME_QUIT}"));
+        run(&mut s, Some(1000), 1);
+        assert!(s.child.is_some(), "a running SteamVR gets its forwarder");
+        // It quits at SteamVR's request; vrserver 1000 takes a while to exit.
+        run(&mut s, Some(1000), 25);
+        assert!(s.child.is_none(), "a forwarder started now brings SteamVR back");
+        assert_eq!(s.failures, 0);
+        assert_eq!(s.status().0, "waiting");
+        run(&mut s, None, 2);
+        assert_eq!(s.status().0, "stopped");
+        // The user starts SteamVR again.
+        run(&mut s, Some(2000), 1);
+        assert!(s.child.is_some(), "the next SteamVR gets one");
+        s.shutdown();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn restarted_steamvr_gets_one_even_if_no_tick_saw_the_gap() {
+        let (mut s, path) = with_forwarder("restart", &format!("exit {EXIT_RUNTIME_QUIT}"));
+        run(&mut s, Some(1000), 1);
+        std::thread::sleep(Duration::from_millis(200));
+        run(&mut s, Some(2000), 1); // reaps the old one; its vrserver was 1000
+        assert!(s.child.is_some());
+        s.shutdown();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn crashed_forwarder_is_still_replaced() {
+        let (mut s, path) = with_forwarder("crash", "exit 1");
+        run(&mut s, Some(1000), 1);
+        std::thread::sleep(Duration::from_millis(200));
+        run(&mut s, Some(1000), 1);
+        assert!(s.child.is_some(), "SteamVR is still running");
+        assert_eq!(s.failures, 1);
+        s.shutdown();
+        let _ = std::fs::remove_file(path);
     }
 
     // ---- exit classification (bug A, 2026-12-12) ----

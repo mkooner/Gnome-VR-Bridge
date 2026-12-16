@@ -80,9 +80,19 @@ fn main() {
     }
 }
 
+/// Connects to the SteamVR that is running, and never starts one: VR_Init as
+/// `Other` launches SteamVR when there is none, so the forwarder brought it
+/// back while the user was closing it (2026-12-13). `Background` fails
+/// instead, so that asks first; the session itself stays `Other`, which the
+/// input actions are known to work with.
+pub(crate) fn connect_running() -> Result<openvr::Context, openvr::InitError> {
+    drop(unsafe { vr_init(ApplicationType::Background) }?);
+    unsafe { vr_init(ApplicationType::Other) }
+}
+
 fn run_probe(duration_s: u64) {
     // 1. Connect to the running SteamVR session.
-    let ctx = unsafe { vr_init(ApplicationType::Other) };
+    let ctx = connect_running();
     let ctx = match ctx {
         Ok(c) => c,
         Err(e) => {

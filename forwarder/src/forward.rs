@@ -46,7 +46,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
-use openvr::{init as vr_init, ApplicationType, ControllerAxis, ControllerState,
+use openvr::{ControllerAxis, ControllerState,
             System, TrackedControllerRole, TrackedDeviceClass, TrackedDeviceIndex,
             TrackingUniverseOrigin};
 use openvr::system::{Event, EventInfo};
@@ -893,6 +893,17 @@ fn dominant_overlay_min(hits: &std::collections::HashMap<u64, u32>, min: u32) ->
 /// desktop (the 16:29 wrong surface was 3.1-4.9 m).
 const DESKTOP_DIST_MIN: f64 = 0.5;
 const DESKTOP_DIST_MAX: f64 = 2.5;
+/// Hysteresis floor for a handle that has ALREADY been blocked at the band
+/// edge: once blocked, its mean must fall this far INSIDE the band before it
+/// may resolve again. Without it a surface hovering at ~2.5 m flips
+/// BLOCKED/RESOLVED on measurement noise — the 2026-12-13 22:20 session had a
+/// desktop at 2.47-2.54 m whose 5-hit mean (2.5004) blocked and whose 6-hit
+/// mean (2.4996) resolved 2 s later, the same handle both rejected and
+/// accepted. A blocked handle now needs < 2.2 m (well clear of the edge, still
+/// far beyond the 0.7-1.1 m measured desktop) to re-resolve; the safe failure
+/// direction is "stays idle, mouse uncontested". Strictly more conservative
+/// than the original band, so the bug-2 wrong surface (3.1-4.9 m) stays blocked.
+const DESKTOP_DIST_RECOVER: f64 = 2.2;
 /// A challenger must out-hit an established (fresh) desktop by this factor to
 /// take over — cumulative counts, so a menu accumulating a few dozen hits
 /// cannot displace a desktop with hundreds.
@@ -905,12 +916,20 @@ const INCUMBENT_STALE: Duration = Duration::from_secs(10);
 ///
 /// `cand_hits`/`cand_dist` are the candidate's cumulative hit count and mean
 /// hit distance; `inc_hits` the incumbent's count (0 when there is none);
-/// `inc_stale` whether the incumbent has gone quiet (> [`INCUMBENT_STALE`]).
-fn desktop_publish_ok(cand_hits: u32, cand_dist: f64, inc_hits: u32, inc_stale: bool) -> bool {
+/// `inc_stale` whether the incumbent has gone quiet (> [`INCUMBENT_STALE`]);
+/// `ever_blocked` whether this handle has already been blocked at the band
+/// edge — if so the mean must clear [`DESKTOP_DIST_RECOVER`] (not just
+/// [`DESKTOP_DIST_MAX`]) before it may resolve, so a surface hovering at the
+/// boundary cannot flap BLOCKED/RESOLVED on noise (2026-12-13 22:20).
+fn desktop_publish_ok(cand_hits: u32, cand_dist: f64, inc_hits: u32,
+                      inc_stale: bool, ever_blocked: bool) -> bool {
     if cand_hits < MIN_DESKTOP_HITS {
         return false; // not enough evidence yet (also blocks 1-hit flips)
     }
-    if !(DESKTOP_DIST_MIN..=DESKTOP_DIST_MAX).contains(&cand_dist) {
+    // Hysteresis: a never-blocked candidate uses the full band; one already
+    // blocked at the edge must come well inside it (RECOVER) to resolve again.
+    let upper = if ever_blocked { DESKTOP_DIST_RECOVER } else { DESKTOP_DIST_MAX };
+    if !(DESKTOP_DIST_MIN..=upper).contains(&cand_dist) {
         return false; // wrong kind of surface (too far / behind the user)
     }
     if inc_hits == 0 || inc_stale {
@@ -1014,7 +1033,7 @@ pub fn run_forward() {
     let mut attempt = 0u32;
     let ctx = loop {
         attempt += 1;
-        match unsafe { vr_init(ApplicationType::Other) } {
+        match crate::connect_running() {
             Ok(c) => break c,
             Err(e) => {
                 let elapsed = vr_started.elapsed();
@@ -2052,11 +2071,16 @@ pub fn run_forward() {
                         }
                         None => (0, false),
                     };
-                    if desktop_publish_ok(cand_hits, cand_dist, inc_hits, inc_stale) {
+                    // Hysteresis state: a handle already in dist_blocked_logged
+                    // has been blocked at the band edge before, so it must now
+                    // clear DESKTOP_DIST_RECOVER (not just MAX) to resolve.
+                    let ever_blocked = dist_blocked_logged.contains(&dh);
+                    if desktop_publish_ok(cand_hits, cand_dist, inc_hits,
+                                          inc_stale, ever_blocked) {
                         if desktop_handle != Some(dh) {
                             let verb = if inc_hits == 0 { "RESOLVED" } else { "SWITCHED" };
                             flog!("[forward] DESKTOP-{verb}: handle={dh} \
-                                   ({cand_hits} hits, mean dist {cand_dist:.2} m; \
+                                   ({cand_hits} hits, mean dist {cand_dist:.3} m; \
                                    incumbent {inc_hits} hits{}) — pointer drives \
                                    from the LIVE desktop (identity map)",
                                   if inc_stale && inc_hits > 0 { ", stale" } else { "" });
@@ -2065,10 +2089,11 @@ pub fn run_forward() {
                     } else if cand_dist > DESKTOP_DIST_MAX && dist_blocked_logged.insert(dh) {
                         flog!("[forward] DESKTOP-BLOCKED: handle={dh} is the dominant \
                                overlay ({cand_hits} hits) but its mean distance \
-                               ({cand_dist:.2} m) is outside the desktop band \
-                               ({DESKTOP_DIST_MIN}-{DESKTOP_DIST_MAX} m) — that is not \
-                               the desktop view; the pointer stays idle (safe) until \
-                               the real desktop is hit");
+                               ({cand_dist:.3} m) is above the desktop band max \
+                               ({DESKTOP_DIST_MAX} m) — that is not the desktop view; \
+                               it must come within {DESKTOP_DIST_RECOVER} m to resolve \
+                               (hysteresis), so the pointer stays idle (safe, mouse \
+                               uncontested) until the real desktop is hit");
                     }
                 }
             }
@@ -2310,6 +2335,18 @@ pub fn run_forward() {
         // bridge to stop emulating (held keys/buttons released first, per
         // the libei contract); it auto-resumes on the first VR command.
         // Re-sent every 5 s so a bridge restart can't leave them held.
+        //
+        // DO NOT debounce this against ray-edge grazes. When the ray crosses
+        // the desktop edge the gate flips hit/miss at ~15 Hz and `idle` is
+        // sent on every miss frame — the bridge logs a burst of
+        // EMU_RELEASED/EMU_RESUMED. That churn is CORRECT and cheap: an
+        // emulating-but-silent device HOLDS its last abs over the shared
+        // pointer (bridge/src/eis.rs release_emulation), so holding `idle`
+        // back for even ~200 ms would pin the pointer and contest the physical
+        // mouse during the graze — exactly the bug-6 failure the release
+        // exists to prevent, and a violation of "miss = mouse uncontested".
+        // The 2026-12-13 22:20 graze (3 idles + 2 resumes in 2 s) tracked the
+        // pointer smoothly; the churn is the price of an uncontested mouse.
         let want_idle = laser_active && !pointing_now;
         if !not_ready {
             if let Some(due) = idle_sig.poll(want_idle, now) {
@@ -2655,22 +2692,53 @@ mod tests {
     #[test]
     fn desktop_publish_policy_blocks_wrong_surfaces_and_steals() {
         // the 16:29 wrong surface: dominant, but 3.9 m away — outside the band
-        assert!(!desktop_publish_ok(11, 3.86, 0, false),
+        assert!(!desktop_publish_ok(11, 3.86, 0, false, false),
                 "a 3.9 m surface must not publish even when dominant");
         // the real desktop (0.9 m), no incumbent -> publishes at the floor
-        assert!(desktop_publish_ok(5, 0.90, 0, false));
+        assert!(desktop_publish_ok(5, 0.90, 0, false, false));
         // below the hit floor -> not enough evidence yet
-        assert!(!desktop_publish_ok(4, 0.90, 0, false));
+        assert!(!desktop_publish_ok(4, 0.90, 0, false, false));
         // a menu must not steal an established desktop (44 < 3*130)
-        assert!(!desktop_publish_ok(44, 0.90, 130, false),
+        assert!(!desktop_publish_ok(44, 0.90, 130, false, false),
                 "a fresh 44-hit menu must not displace a 130-hit desktop");
         // but a candidate that truly out-hits by the margin can take over
-        assert!(desktop_publish_ok(400, 0.90, 130, false));
+        assert!(desktop_publish_ok(400, 0.90, 130, false, false));
         // stale incumbent (overlay recreated mid-session) -> takeover at floor
-        assert!(desktop_publish_ok(5, 0.90, 130, true),
+        assert!(desktop_publish_ok(5, 0.90, 130, true, false),
                 "a stale incumbent must not block a fresh in-band desktop");
         // a too-close surface (behind/inside the user) is also not the desktop
-        assert!(!desktop_publish_ok(50, 0.10, 0, false));
+        assert!(!desktop_publish_ok(50, 0.10, 0, false, false));
+    }
+
+    /// 2026-12-13 22:20: a desktop measured at 2.47-2.54 m had its 5-hit mean
+    /// (2.5004) BLOCKED and its 6-hit mean (2.4996) RESOLVED 2 s later — the
+    /// same handle both rejected and accepted, because the band edge is a hard
+    /// line and the mean is noisy. Hysteresis: once blocked, the mean must fall
+    /// below DESKTOP_DIST_RECOVER (2.2 m) before the handle may resolve again.
+    #[test]
+    fn desktop_publish_band_has_hysteresis() {
+        // a NEVER-blocked candidate at the edge still uses the full band:
+        // 2.49 m (inside 0.5..=2.5) publishes, 2.51 m (outside) does not.
+        assert!(desktop_publish_ok(6, 2.49, 0, false, false),
+                "a fresh candidate just inside the band resolves");
+        assert!(!desktop_publish_ok(5, 2.51, 0, false, false),
+                "a fresh candidate just outside the band is blocked");
+        // the exact 22:20 flap: blocked at 2.5004, then 2.4996 two seconds
+        // later. With hysteresis the 2.4996 mean is ABOVE the 2.2 m recover
+        // floor, so the once-blocked handle stays blocked — no flap.
+        assert!(!desktop_publish_ok(6, 2.4996, 0, false, true),
+                "a once-blocked handle at 2.4996 m must NOT resolve (hysteresis)");
+        assert!(!desktop_publish_ok(6, 2.49, 0, false, true),
+                "a once-blocked handle at 2.49 m must NOT resolve (still > 2.2)");
+        // only well inside the band does a blocked handle re-resolve
+        assert!(desktop_publish_ok(7, 2.19, 0, false, true),
+                "a once-blocked handle that comes within 2.2 m resolves");
+        assert!(desktop_publish_ok(7, 0.90, 0, false, true),
+                "a blocked handle that is clearly the desktop (0.9 m) resolves");
+        // hysteresis never LOOSENS: a blocked handle is held to the stricter
+        // floor, so the bug-2 wrong surface stays blocked either way.
+        assert!(!desktop_publish_ok(50, 3.86, 0, false, true),
+                "the 3.9 m wrong surface stays blocked even with hysteresis");
     }
 
     /// Bug 1 (2026-12-11): the put-down gate passes an IDLE state for a
